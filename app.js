@@ -4,7 +4,7 @@
   // ===== КОНСТАНТЫ И СОСТОЯНИЕ =====
   const DB_NAME = 'Travel2627Vault';
   const DB_VERSION = 1;
-  const VAULT_VERSION = '2026-12-23-v8';
+  const VAULT_VERSION = '2026-12-23-v9';
   const STATE_KEY = 'travel2627_user_state_v1';
   const SYNC_CFG_KEY = 'travel2627_sync_cfg_v1';
   const THEME_KEY = 'travel2627_theme';
@@ -167,6 +167,13 @@
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;');
+  }
+
+  function linkify(str) {
+    return esc(str).replace(
+      /(https?:\/\/[^\s<)]+)/g,
+      (url) => `<a href="${url}" target="_blank" rel="noopener" style="color:var(--primary);word-break:break-all;">${url}</a>`
+    );
   }
 
   function fmtMoney(amount, currency) {
@@ -426,8 +433,8 @@
     if (ev.dates) body += `<div class="event-meta">Даты: ${esc(ev.dates)}</div>`;
     if (ev.bookingId) body += `<div class="event-meta">Бронь: <strong>${esc(ev.bookingId)}</strong></div>`;
     if (ev.paymentStatus) body += `<div class="event-meta">Оплата: <strong>${esc(ev.paymentStatus)}</strong></div>`;
-    if (ev.details) body += `<div class="event-meta">${esc(ev.details)}</div>`;
-    if (ev.notes) body += `<div class="event-meta">💡 ${esc(ev.notes)}</div>`;
+    if (ev.details) body += `<div class="event-meta">${linkify(ev.details)}</div>`;
+    if (ev.notes) body += `<div class="event-meta">💡 ${linkify(ev.notes)}</div>`;
 
     const chips = [];
     if (ev.pnr && !ev.pnr.includes('Скачать')) {
@@ -1440,11 +1447,14 @@
 
     $('rulesContainer').innerHTML = tripData.rules
       .map(
-        (r) => `
-        <div class="card">
-          <div style="font-weight:700; margin-bottom:4px;">${esc(r.country)}</div>
-          <div style="font-size:13.5px; color:var(--text-muted);">${esc(r.text)}</div>
-        </div>`
+        (r, idx) => `
+        <details class="card" ${idx === 0 ? 'open' : ''}>
+          <summary style="font-weight:700; cursor:pointer; list-style:none; display:flex; justify-content:space-between; align-items:center;">
+            <span>${esc(r.country)}</span>
+            <span style="font-size:12px; color:var(--text-soft);">▾</span>
+          </summary>
+          <div style="font-size:13.5px; color:var(--text-muted); margin-top:8px; line-height:1.5;">${linkify(r.text)}</div>
+        </details>`
       )
       .join('');
   }
