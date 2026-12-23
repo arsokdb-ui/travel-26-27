@@ -4,6 +4,7 @@
   // ===== КОНСТАНТЫ И СОСТОЯНИЕ =====
   const DB_NAME = 'Travel2627Vault';
   const DB_VERSION = 1;
+  const VAULT_VERSION = '2026-12-23-v6';
   const STATE_KEY = 'travel2627_user_state_v1';
   const SYNC_CFG_KEY = 'travel2627_sync_cfg_v1';
   const THEME_KEY = 'travel2627_theme';
@@ -1396,9 +1397,13 @@
   }
 
   // ===== ОТРИСОВКА: ВКЛАДКА «ЗАДАЧИ И ПРАВИЛА» =====
+  function isTaskDone(t) {
+    return userState.tasksDone[t.id] !== undefined ? !!userState.tasksDone[t.id] : !!t.done;
+  }
+
   function renderTasks() {
     const tasks = tripData.tasks;
-    const undoneUrgent = tasks.filter((t) => t.urgent && !userState.tasksDone[t.id]).length;
+    const undoneUrgent = tasks.filter((t) => t.urgent && !isTaskDone(t)).length;
     const badge = $('tasksNavBadge');
     if (undoneUrgent > 0) {
       badge.textContent = String(undoneUrgent);
@@ -1409,7 +1414,7 @@
 
     $('tasksContainer').innerHTML = tasks
       .map((t) => {
-        const done = !!userState.tasksDone[t.id];
+        const done = isTaskDone(t);
         return `
           <div class="card ${t.urgent && !done ? 'card-warn' : ''} ${done ? 'task-done' : ''}">
             <label class="task-row">
@@ -1648,6 +1653,7 @@
     }
     if (remember) {
       await dbSet('kv', 'cachedTripData', tripData);
+      await dbSet('kv', 'cachedVaultVersion', VAULT_VERSION);
     }
     storedDocIds = new Set(await dbKeys('docs'));
     $('lockScreen').classList.add('hidden');
@@ -1846,12 +1852,14 @@
       if (e.target === $('modalBackdrop')) closeModal();
     });
 
-    // 1. Сначала проверяем локальный офлайн-кэш — если уже входили, открываем мгновенно!
+    // 1. Сначала проверяем локальный офлайн-кэш — если версия актуальна (или мы офлайн), открываем мгновенно!
     let cached = null;
+    let cachedVer = null;
     try {
       cached = await dbGet('kv', 'cachedTripData');
+      cachedVer = await dbGet('kv', 'cachedVaultVersion');
     } catch (_) {}
-    if (cached) {
+    if (cached && (!navigator.onLine || cachedVer === VAULT_VERSION)) {
       hasEncryptedVault = true;
       await unpackDecryptedVault(cached, false);
       return;
