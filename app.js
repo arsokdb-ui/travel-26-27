@@ -23,7 +23,10 @@
       updatedAt: 0,
       includeUaeTaxi: false,
       cardBalances: {},     // { cardId: { balance, balanceKnown, updatedAt } }
-      paidOverrides: {},    // { paymentId: { status, actualAmount, paidDate, note } }
+      paidOverrides: {},    // { paymentId: { status, actualAmount, paidDate, note, cardId, amount, title, dueDate, dueLabel, currency } }
+      customPayments: [],   // [{ id, title, category, cardId, amount, currency, dueDate, dueLabel, status, note }]
+      refunds: [],          // [{ id, title, cardId, amount, currency, createdAt }]
+      dayNotes: {},         // { 'YYYY-MM-DD': [{ id, title, details, time }] }
       extraOps: [],         // [{ id, cardId, type: 'expense'|'topup', amount, title, date }]
       tasksDone: {},        // { taskId: true }
       customDocs: []        // [{ id, title, type, owner, day, meta, mime }]
@@ -225,13 +228,20 @@
   }
 
   function getEffectivePayments() {
-    return tripData.payments.map((p) => {
+    const base = [...tripData.payments, ...(userState.customPayments || [])];
+    return base.map((p) => {
       const ov = userState.paidOverrides[p.id];
       if (!ov) return { ...p };
       return {
         ...p,
+        title: ov.title != null ? ov.title : p.title,
+        cardId: ov.cardId != null ? ov.cardId : p.cardId,
+        amount: ov.amount != null ? Number(ov.amount) : p.amount,
+        currency: ov.currency != null ? ov.currency : p.currency,
+        dueDate: ov.dueDate != null ? ov.dueDate : p.dueDate,
+        dueLabel: ov.dueLabel != null ? ov.dueLabel : p.dueLabel,
         status: ov.status || p.status,
-        actualAmount: ov.actualAmount != null ? Number(ov.actualAmount) : p.amount,
+        actualAmount: ov.actualAmount != null ? Number(ov.actualAmount) : (ov.amount != null ? Number(ov.amount) : p.amount),
         paidDate: ov.paidDate || p.dueLabel,
         userNote: ov.note || ''
       };
@@ -343,6 +353,7 @@
       const dayDocs = (day.docIds || [])
         .map((id) => getAllDocs().find((doc) => doc.id === id))
         .filter(Boolean);
+      const customNotes = (userState.dayNotes && userState.dayNotes[day.date]) || [];
 
       content.innerHTML = `
         <div class="day-banner">
@@ -350,7 +361,22 @@
             <h2>${day.flag} ${esc(day.shortDate)}, ${esc(day.weekday)} — ${esc(day.city)}</h2>
             <div class="day-banner-sub">Часовой пояс: ${esc(day.tz)}</div>
           </div>
+          <button class="btn btn-sm btn-primary" data-add-day-note="${esc(day.date)}">+ Изменение</button>
         </div>
+        ${customNotes
+          .map(
+            (n) => `
+          <div class="card card-warn">
+            <div class="event-top">
+              <span class="event-badge">⚡ Изменение в пути</span>
+              <button class="btn btn-sm" data-del-day-note="${esc(day.date)}" data-note-id="${esc(n.id)}" title="Удалить">✕</button>
+            </div>
+            <div class="event-title">${esc(n.title)}</div>
+            ${n.time ? `<div class="event-meta">Время: <strong>${esc(n.time)}</strong></div>` : ''}
+            ${n.details ? `<div class="event-meta">${esc(n.details)}</div>` : ''}
+          </div>`
+          )
+          .join('')}
         ${day.events.map(renderEventCard).join('')}
         ${
           dayDocs.length
@@ -471,6 +497,30 @@
 
     $('moneyAlerts').innerHTML = alerts.join('');
 
+    // Ожидаемые возвраты денег
+    const refunds = userState.refunds || [];
+    $('refundsContainer').innerHTML = refunds.length
+      ? `<div class="section-title" style="margin-top:4px;">Ожидаемые возвраты на карты</div>` +
+        refunds
+          .map((r) => {
+            const c = tripData.cards.find((x) => x.id === r.cardId);
+            return `
+              <div class="card card-warn">
+                <div class="pay-row">
+                  <div>
+                    <div style="font-weight:700;">↩️ Ждём возврат: ${esc(r.title)}</div>
+                    <div style="font-size:12.5px; color:var(--text-muted);">Карта: ${esc(c ? c.name : 'другая')} · от ${esc(r.createdAt)}</div>
+                  </div>
+                  <div style="text-align:right;">
+                    <div class="pay-amount" style="color:var(--success);">+${fmtMoney(r.amount, r.currency)}</div>
+                    <button class="btn btn-sm btn-success" style="margin-top:6px;" data-refund-ok="${esc(r.id)}">Пришёл ✓</button>
+                  </div>
+                </div>
+              </div>`;
+          })
+          .join('')
+      : '';
+
     // Бейдж на нижней навигации
     const deficitCount = forecasts.filter((f) => f.totalDeficit > 0).length;
     const moneyBadge = $('moneyNavBadge');
@@ -508,7 +558,10 @@
                   <div style="text-align:right; flex-shrink:0;">
                     <div style="font-weight:700;">−${fmtMoney(payment.amount, card.currency)}</div>
                     <div class="ladder-after ${after < 0 ? 'neg' : 'pos'}">ост. ${fmtMoney(after, card.currency)}</div>
-                    <button class="btn btn-sm" style="margin-top:4px;" data-confirm-pay="${esc(payment.id)}">Оплачено ✓</button>
+                    <div style="display:flex; gap:4px; justify-content:flex-end; margin-top:4px;">
+                      <button class="btn btn-sm" data-edit-pay="${esc(payment.id)}" title="Сменить карту / отменить">✏️</button>
+                      <button class="btn btn-sm" data-confirm-pay="${esc(payment.id)}">Оплачено ✓</button>
+                    </div>
                   </div>
                 </div>`
                 )
@@ -620,10 +673,16 @@
                 <div class="pay-amount">${fmtMoney(p.actualAmount != null ? p.actualAmount : p.amount, p.currency)}</div>
                 ${
                   p.status === 'pending'
-                    ? `<button class="btn btn-sm btn-primary" style="margin-top:8px;" data-confirm-pay="${esc(p.id)}">Оплачено ✓</button>`
-                    : p.status === 'paid' && userState.paidOverrides[p.id]
-                    ? `<button class="btn btn-sm" style="margin-top:8px;" data-undo-pay="${esc(p.id)}">Вернуть ↺</button>`
-                    : ''
+                    ? `<div style="display:flex; gap:4px; justify-content:flex-end; margin-top:8px;">
+                        <button class="btn btn-sm" data-edit-pay="${esc(p.id)}" title="Сменить карту / отменить">✏️</button>
+                        <button class="btn btn-sm btn-primary" data-confirm-pay="${esc(p.id)}">Оплачено ✓</button>
+                      </div>`
+                    : p.status === 'paid'
+                    ? `<div style="display:flex; gap:4px; justify-content:flex-end; margin-top:8px;">
+                        ${userState.paidOverrides[p.id] ? `<button class="btn btn-sm" data-undo-pay="${esc(p.id)}">↺</button>` : ''}
+                        <button class="btn btn-sm" data-req-refund="${esc(p.id)}">Возврат</button>
+                      </div>`
+                    : `<button class="btn btn-sm" style="margin-top:8px;" data-restore-pay="${esc(p.id)}">Восстановить</button>`
                 }
               </div>
             </div>
@@ -670,6 +729,298 @@
     });
     tabMoney.querySelectorAll('[data-del-op]').forEach((btn) => {
       btn.addEventListener('click', () => deleteExtraOp(btn.dataset.delOp));
+    });
+    tabMoney.querySelectorAll('[data-edit-pay]').forEach((btn) => {
+      btn.addEventListener('click', () => openEditPaymentModal(btn.dataset.editPay));
+    });
+    tabMoney.querySelectorAll('[data-req-refund]').forEach((btn) => {
+      btn.addEventListener('click', () => openRequestRefundModal(btn.dataset.reqRefund));
+    });
+    tabMoney.querySelectorAll('[data-refund-ok]').forEach((btn) => {
+      btn.addEventListener('click', () => confirmRefundReceived(btn.dataset.refundOk));
+    });
+    tabMoney.querySelectorAll('[data-restore-pay]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        userState.paidOverrides[btn.dataset.restorePay] = {
+          ...(userState.paidOverrides[btn.dataset.restorePay] || {}),
+          status: 'pending'
+        };
+        saveUserState();
+        renderMoney();
+        showToast('Платёж возвращён в предстоящие');
+      });
+    });
+  }
+
+  function openEditPaymentModal(paymentId) {
+    const pay = getEffectivePayments().find((p) => p.id === paymentId);
+    if (!pay) return;
+    const cardOptions = tripData.cards
+      .map((c) => `<option value="${esc(c.id)}" ${c.id === pay.cardId ? 'selected' : ''}>${esc(c.name)} (${esc(c.currency)})</option>`)
+      .join('');
+
+    openModal(`
+      <h3>Изменить платёж / сменить карту</h3>
+      <div class="field">
+        <label>Название (например, новый отель)</label>
+        <input id="epTitle" type="text" value="${esc(pay.title)}" />
+      </div>
+      <div class="field">
+        <label>Карта списания (если карта заблокирована — выберите другую)</label>
+        <select id="epCard">${cardOptions}</select>
+      </div>
+      <div class="field">
+        <label>Сумма (в валюте выбранной карты)</label>
+        <input id="epAmount" type="number" step="0.01" inputmode="decimal" value="${pay.amount}" />
+      </div>
+      <div class="field">
+        <label>Дата списания</label>
+        <input id="epDate" type="date" value="${esc(pay.dueDate || '2026-12-26')}" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn" id="mCancel">Закрыть</button>
+        <button class="btn btn-primary" id="mSave">Сохранить</button>
+      </div>
+      <button class="btn btn-danger" style="width:100%; margin-top:10px;" id="mCancelPay">✕ Отменить платёж (бронь отменена)</button>
+    `);
+
+    $('mCancel').addEventListener('click', closeModal);
+    $('mSave').addEventListener('click', () => {
+      const newCardId = $('epCard').value;
+      const newCard = tripData.cards.find((c) => c.id === newCardId);
+      const amt = parseFloat(($('epAmount').value || '').replace(',', '.'));
+      if (Number.isNaN(amt) || amt < 0) {
+        showToast('Введите корректную сумму');
+        return;
+      }
+      const dVal = $('epDate').value || pay.dueDate;
+      const dLabel = dVal ? dVal.split('-').reverse().slice(0, 2).join('.') : pay.dueLabel;
+      userState.paidOverrides[paymentId] = {
+        ...(userState.paidOverrides[paymentId] || {}),
+        title: ($('epTitle').value || '').trim() || pay.title,
+        cardId: newCardId,
+        currency: newCard ? newCard.currency : pay.currency,
+        amount: amt,
+        dueDate: dVal,
+        dueLabel: dLabel,
+        status: 'pending'
+      };
+      saveUserState();
+      closeModal();
+      renderMoney();
+      showToast('Платёж обновлён, прогноз пересчитан ✅');
+    });
+
+    $('mCancelPay').addEventListener('click', () => {
+      userState.paidOverrides[paymentId] = {
+        ...(userState.paidOverrides[paymentId] || {}),
+        status: 'archived'
+      };
+      saveUserState();
+      closeModal();
+      renderMoney();
+      showToast('Платёж отменён — деньги освобождены в прогнозе ✅');
+    });
+  }
+
+  function openNewPaymentModal() {
+    const cardOptions = tripData.cards
+      .map((c) => `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.currency)})</option>`)
+      .join('');
+
+    openModal(`
+      <h3>+ Новый платёж (новый отель / бронь)</h3>
+      <div class="field">
+        <label>За что</label>
+        <input id="npTitle" type="text" placeholder="Например: Новый отель в Джайпуре" />
+      </div>
+      <div class="field">
+        <label>Категория</label>
+        <select id="npCat">
+          <option value="Жильё">Жильё</option>
+          <option value="Перелёт">Перелёт</option>
+          <option value="Транспорт">Транспорт</option>
+          <option value="Активности">Активности</option>
+          <option value="Прочее">Прочее</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>Карта / способ оплаты</label>
+        <select id="npCard">${cardOptions}</select>
+      </div>
+      <div class="field">
+        <label>Сумма (в валюте карты)</label>
+        <input id="npAmount" type="number" step="0.01" inputmode="decimal" placeholder="Например: 120" />
+      </div>
+      <div class="field">
+        <label>Дата списания</label>
+        <input id="npDate" type="date" value="${new Date().toISOString().slice(0, 10)}" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn" id="mCancel">Отмена</button>
+        <button class="btn btn-primary" id="mAdd">Добавить</button>
+      </div>
+    `);
+
+    $('mCancel').addEventListener('click', closeModal);
+    $('mAdd').addEventListener('click', () => {
+      const title = ($('npTitle').value || '').trim();
+      const amt = parseFloat(($('npAmount').value || '').replace(',', '.'));
+      if (!title || Number.isNaN(amt) || amt <= 0) {
+        showToast('Укажите название и сумму');
+        return;
+      }
+      const cardId = $('npCard').value;
+      const card = tripData.cards.find((c) => c.id === cardId);
+      const dVal = $('npDate').value || new Date().toISOString().slice(0, 10);
+      const dLabel = dVal.split('-').reverse().slice(0, 2).join('.');
+      if (!userState.customPayments) userState.customPayments = [];
+      userState.customPayments.push({
+        id: 'cpay_' + Date.now(),
+        title,
+        category: $('npCat').value,
+        cardId,
+        amount: amt,
+        currency: card ? card.currency : 'USD',
+        dueDate: dVal,
+        dueLabel: dLabel,
+        status: 'pending',
+        note: 'Добавлено вручную в пути'
+      });
+      saveUserState();
+      closeModal();
+      renderMoney();
+      if (card) {
+        const f = computeCardForecast(card);
+        if (f.totalDeficit > 0) {
+          showToast(`Добавлено! Внимание: по ${card.name} не хватает ${fmtMoney(f.totalDeficit, card.currency)}`, 4000);
+          return;
+        }
+      }
+      showToast('Новый платёж добавлен в календарь ✅');
+    });
+  }
+
+  function openRequestRefundModal(paymentId) {
+    const pay = getEffectivePayments().find((p) => p.id === paymentId);
+    if (!pay) return;
+    const cardOptions = tripData.cards
+      .map((c) => `<option value="${esc(c.id)}" ${c.id === pay.cardId ? 'selected' : ''}>${esc(c.name)} (${esc(c.currency)})</option>`)
+      .join('');
+    openModal(`
+      <h3>Оформить ожидание возврата</h3>
+      <div style="font-size:13px; color:var(--text-muted); margin-bottom:12px;">
+        Если бронь отменена, но деньги ещё не вернулись на карту — поставьте возврат на контроль. Когда деньги придут, нажмёте «Пришёл ✓» и баланс увеличится.
+      </div>
+      <div class="field">
+        <label>На какую карту ждём возврат</label>
+        <select id="rfCard">${cardOptions}</select>
+      </div>
+      <div class="field">
+        <label>Ожидаемая сумма возврата (в валюте карты)</label>
+        <input id="rfAmount" type="number" step="0.01" inputmode="decimal" value="${pay.actualAmount != null ? pay.actualAmount : pay.amount}" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn" id="mCancel">Отмена</button>
+        <button class="btn btn-primary" id="mSave">Поставить на контроль</button>
+      </div>
+    `);
+    $('mCancel').addEventListener('click', closeModal);
+    $('mSave').addEventListener('click', () => {
+      const amt = parseFloat(($('rfAmount').value || '').replace(',', '.'));
+      if (Number.isNaN(amt) || amt <= 0) {
+        showToast('Введите сумму возврата');
+        return;
+      }
+      const cardId = $('rfCard').value;
+      const card = tripData.cards.find((c) => c.id === cardId);
+      if (!userState.refunds) userState.refunds = [];
+      userState.refunds.push({
+        id: 'rf_' + Date.now(),
+        title: pay.title,
+        cardId,
+        amount: amt,
+        currency: card ? card.currency : pay.currency,
+        createdAt: new Date().toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' })
+      });
+      userState.paidOverrides[paymentId] = {
+        ...(userState.paidOverrides[paymentId] || {}),
+        status: 'archived'
+      };
+      saveUserState();
+      closeModal();
+      renderMoney();
+      showToast('Возврат поставлен на контроль ↩️');
+    });
+  }
+
+  function confirmRefundReceived(refundId) {
+    const idx = (userState.refunds || []).findIndex((r) => r.id === refundId);
+    if (idx === -1) return;
+    const r = userState.refunds[idx];
+    const card = tripData.cards.find((c) => c.id === r.cardId);
+    const nowLabel = new Date().toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
+    if (card) {
+      const cs = getCardState(card);
+      userState.cardBalances[card.id] = {
+        balance: Math.round((cs.balance + Number(r.amount)) * 100) / 100,
+        balanceKnown: true,
+        updatedAt: nowLabel
+      };
+      userState.extraOps.push({
+        id: 'op_' + Date.now(),
+        cardId: card.id,
+        type: 'topup',
+        amount: Number(r.amount),
+        title: `Возврат: ${r.title}`,
+        date: nowLabel
+      });
+    }
+    userState.refunds.splice(idx, 1);
+    saveUserState();
+    renderMoney();
+    showToast(`Возврат ${fmtMoney(r.amount, r.currency)} зачислен на баланс ✅`, 3200);
+  }
+
+  function openAddDayNoteModal(dateStr) {
+    openModal(`
+      <h3>+ Изменение дня (${esc(dateStr)})</h3>
+      <div class="field">
+        <label>Что изменилось (новый отель / перенос рейса / сафари)</label>
+        <input id="dnTitle" type="text" placeholder="Например: Новый отель / Сафари перенесено" />
+      </div>
+      <div class="field">
+        <label>Время (необязательно)</label>
+        <input id="dnTime" type="text" placeholder="Например: 04:15 или заезд 14:00" />
+      </div>
+      <div class="field">
+        <label>Подробности (адрес, номер брони, контакт)</label>
+        <textarea id="dnDetails" rows="3" placeholder="Адрес, телефон, номер брони…"></textarea>
+      </div>
+      <div class="modal-actions">
+        <button class="btn" id="mCancel">Отмена</button>
+        <button class="btn btn-primary" id="mSave">Добавить</button>
+      </div>
+    `);
+    $('mCancel').addEventListener('click', closeModal);
+    $('mSave').addEventListener('click', () => {
+      const title = ($('dnTitle').value || '').trim();
+      if (!title) {
+        showToast('Введите заголовок изменения');
+        return;
+      }
+      if (!userState.dayNotes) userState.dayNotes = {};
+      if (!userState.dayNotes[dateStr]) userState.dayNotes[dateStr] = [];
+      userState.dayNotes[dateStr].unshift({
+        id: 'dn_' + Date.now(),
+        title,
+        time: ($('dnTime').value || '').trim(),
+        details: ($('dnDetails').value || '').trim()
+      });
+      saveUserState();
+      closeModal();
+      renderPlan();
+      showToast('Изменение добавлено в план ✅');
     });
   }
 
@@ -1209,6 +1560,21 @@
     root.querySelectorAll('[data-open-doc]').forEach((btn) => {
       btn.addEventListener('click', () => openDocument(btn.dataset.openDoc));
     });
+    root.querySelectorAll('[data-add-day-note]').forEach((btn) => {
+      btn.addEventListener('click', () => openAddDayNoteModal(btn.dataset.addDayNote));
+    });
+    root.querySelectorAll('[data-del-day-note]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const d = btn.dataset.delDayNote;
+        const nid = btn.dataset.noteId;
+        if (userState.dayNotes && userState.dayNotes[d]) {
+          userState.dayNotes[d] = userState.dayNotes[d].filter((x) => x.id !== nid);
+          saveUserState();
+          renderPlan();
+          showToast('Изменение удалено');
+        }
+      });
+    });
   }
 
   function renderAll() {
@@ -1281,6 +1647,7 @@
     });
 
     $('planSearch').addEventListener('input', renderPlan);
+    $('addPaymentBtn').addEventListener('click', openNewPaymentModal);
     $('toggleUaeTaxi').addEventListener('change', (e) => {
       userState.includeUaeTaxi = e.target.checked;
       saveUserState();
@@ -1377,24 +1744,65 @@
       if (!file) return;
       const targetId = e.target.dataset.targetDocId;
       const buf = new Uint8Array(await file.arrayBuffer());
-      const id = targetId || 'USER_' + Date.now();
-      await dbSet('docs', id, { mime: file.type || 'application/pdf', bytes: buf });
-      if (!targetId) {
+      e.target.value = '';
+
+      if (targetId) {
+        await dbSet('docs', targetId, { mime: file.type || 'application/pdf', bytes: buf });
+        storedDocIds = new Set(await dbKeys('docs'));
+        renderDocs();
+        showToast('Файл прикреплён в офлайн-сейф ✅');
+        return;
+      }
+
+      const defaultTitle = file.name.replace(/\.[^.]+$/, '');
+      openModal(`
+        <h3>Сохранить документ в офлайн</h3>
+        <div class="field">
+          <label>Название</label>
+          <input id="ndTitle" type="text" value="${esc(defaultTitle)}" />
+        </div>
+        <div class="field">
+          <label>Тип документа</label>
+          <select id="ndType">
+            <option value="Отель">Отель</option>
+            <option value="Билет">Билет</option>
+            <option value="Виза">Виза</option>
+            <option value="Трансфер">Трансфер</option>
+            <option value="Страховка">Страховка</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Чей документ</label>
+          <select id="ndOwner">
+            <option value="shared">Общий</option>
+            <option value="denis">Денис</option>
+            <option value="nataliia">Наталия</option>
+          </select>
+        </div>
+        <div class="modal-actions">
+          <button class="btn" id="mCancel">Отмена</button>
+          <button class="btn btn-primary" id="mSaveDoc">Сохранить</button>
+        </div>
+      `);
+      $('mCancel').addEventListener('click', closeModal);
+      $('mSaveDoc').addEventListener('click', async () => {
+        const id = 'USER_' + Date.now();
+        await dbSet('docs', id, { mime: file.type || 'application/pdf', bytes: buf });
         userState.customDocs.push({
           id,
-          title: file.name.replace(/\.[^.]+$/, ''),
-          type: 'Виза',
-          owner: 'shared',
+          title: ($('ndTitle').value || '').trim() || defaultTitle,
+          type: $('ndType').value,
+          owner: $('ndOwner').value,
           day: 'Добавлено с телефона',
           status: 'ready',
           meta: `${(file.size / 1024).toFixed(0)} КБ · сохранено в офлайне`
         });
         saveUserState(false);
-      }
-      storedDocIds = new Set(await dbKeys('docs'));
-      e.target.value = '';
-      renderDocs();
-      showToast('Файл сохранён в офлайн-сейф ✅');
+        storedDocIds = new Set(await dbKeys('docs'));
+        closeModal();
+        renderDocs();
+        showToast('Файл сохранён в офлайн-сейф ✅');
+      });
     });
 
     $('modalBackdrop').addEventListener('click', (e) => {

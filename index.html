@@ -59,11 +59,15 @@
       <!-- Вкладка 2: Деньги и карты -->
       <section id="tab-money" class="tab-panel">
         <div id="moneyAlerts"></div>
+        <div id="refundsContainer"></div>
         <div class="toggle-row">
           <span>Учитывать оценку такси ОАЭ (~$210) в прогнозе *2503</span>
           <input id="toggleUaeTaxi" type="checkbox" style="width:20px;height:20px;accent-color:var(--primary);" />
         </div>
-        <div class="section-title">Карты и наличные (кассовый прогноз)</div>
+        <div class="section-title" style="display:flex;justify-content:space-between;align-items:center;">
+          <span>Карты и наличные (кассовый прогноз)</span>
+          <button id="addPaymentBtn" class="btn btn-sm btn-primary">+ Новый платёж</button>
+        </div>
         <div id="cardsContainer"></div>
         <div class="section-title">Все оплаты и календарь списаний</div>
         <div id="payFilters" class="filter-row"></div>
