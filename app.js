@@ -1319,22 +1319,59 @@
     bindCommonActions($('docsContainer'));
   }
 
+  let activeDocBlobUrl = null;
+
   async function openDocument(docId) {
     const doc = getAllDocs().find((d) => d.id === docId);
-    const stored = await dbGet('docs', docId);
+    let stored = null;
+    try {
+      stored = await dbGet('docs', docId);
+    } catch (_) {}
+
     if (stored && stored.bytes) {
-      const blob = new Blob([stored.bytes], { type: stored.mime || 'application/pdf' });
-      const url = URL.createObjectURL(blob);
-      const win = window.open(url, '_blank');
-      if (!win) {
-        openModal(`
-          <h3>${esc(doc ? doc.title : docId)}</h3>
-          <p style="font-size:13.5px; color:var(--text-muted);">Нажмите ниже, чтобы открыть сохранённый файл в полноэкранном просмотрщике:</p>
-          <a class="btn btn-primary" style="width:100%; text-decoration:none; margin-bottom:10px;" href="${url}" target="_blank" rel="noopener">📄 Открыть файл</a>
-          <button class="btn" style="width:100%;" id="mCloseDoc">Закрыть</button>
-        `);
-        $('mCloseDoc').addEventListener('click', closeModal);
+      if (activeDocBlobUrl) {
+        try { URL.revokeObjectURL(activeDocBlobUrl); } catch (_) {}
       }
+      const mime = stored.mime || 'application/pdf';
+      const blob = new Blob([stored.bytes], { type: mime });
+      const url = URL.createObjectURL(blob);
+      activeDocBlobUrl = url;
+      const safeName = ((doc ? doc.title : docId) || 'document').replace(/[^\wа-яА-ЯёЁ\s.-]/g, '').trim() + (mime.includes('pdf') ? '.pdf' : '.jpg');
+      const isImg = mime.startsWith('image/');
+
+      openModal(`
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:10px;">
+          <div>
+            <h3 style="margin:0;">${esc(doc ? doc.title : docId)}</h3>
+            <div style="font-size:12.5px; color:var(--text-soft); margin-top:2px;">${esc(doc?.meta || 'Офлайн-документ')}</div>
+          </div>
+          <button class="btn btn-sm" id="mCloseDoc">✕</button>
+        </div>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:12px;">
+          <a class="btn btn-primary" style="text-decoration:none;" href="${url}" target="_blank" rel="noopener">📄 Весь экран</a>
+          <button class="btn" id="mShareDoc">📤 Открыть в iOS</button>
+        </div>
+        ${
+          isImg
+            ? `<img src="${url}" style="width:100%; border-radius:12px; border:1px solid var(--border);" alt="${esc(doc?.title || '')}" />`
+            : `<iframe src="${url}" style="width:100%; height:56vh; border:1px solid var(--border); border-radius:12px; background:#fff;"></iframe>`
+        }
+        <a class="btn" style="width:100%; text-decoration:none; margin-top:10px;" href="${url}" download="${esc(safeName)}">⬇️ Скачать файл (${(blob.size / 1024).toFixed(0)} КБ)</a>
+      `);
+
+      $('mCloseDoc').addEventListener('click', closeModal);
+      $('mShareDoc').addEventListener('click', async () => {
+        try {
+          const file = new File([blob], safeName, { type: mime });
+          if (navigator.canShare && navigator.canShare({ files: [file] })) {
+            await navigator.share({ files: [file], title: doc ? doc.title : docId });
+            return;
+          }
+        } catch (err) {
+          if (err && err.name === 'AbortError') return;
+        }
+        window.open(url, '_blank');
+      });
       return;
     }
 
