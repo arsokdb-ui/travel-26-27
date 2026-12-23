@@ -1809,54 +1809,101 @@
       if (e.target === $('modalBackdrop')) closeModal();
     });
 
-    // Проверяем, есть ли зашифрованный vault.enc (бинарный формат)
-    let vaultBuf = null;
-    try {
-      const resp = await fetch('./vault.enc', { cache: 'no-store' });
-      if (resp.ok) {
-        vaultBuf = await resp.arrayBuffer();
-        if (vaultBuf && vaultBuf.byteLength > 44) {
-          hasEncryptedVault = true;
-        }
-      }
-    } catch (_) {}
-
-    if (hasEncryptedVault && vaultBuf) {
-      const cached = await dbGet('kv', 'cachedTripData');
-      if (cached) {
-        await unpackDecryptedVault(cached, false);
-        return;
-      }
-      $('lockScreen').classList.remove('hidden');
-      const tryUnlock = async () => {
-        const pass = $('lockPassword').value;
-        if (!pass) {
-          $('lockError').textContent = 'Введите пароль';
-          return;
-        }
-        $('lockError').textContent = 'Расшифровка и сохранение документов…';
-        try {
-          const payload = await decryptBinaryVault(vaultBuf, pass);
-          unlockedVaultPass = pass;
-          await unpackDecryptedVault(payload, $('lockRemember').checked);
-        } catch (_) {
-          $('lockError').textContent = 'Неверный пароль. Попробуйте ещё раз.';
-        }
-      };
-      $('lockSubmit').addEventListener('click', tryUnlock);
-      $('lockPassword').addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') tryUnlock();
-      });
+    // 1. Сначала проверяем локальный офлайн-кэш — если уже входили, открываем мгновенно!
+    const cached = await dbGet('kv', 'cachedTripData');
+    if (cached) {
+      hasEncryptedVault = true;
+      await unpackDecryptedVault(cached, false);
       return;
     }
 
-    // Локальный незашифрованный режим разработки (trip-data.json)
-    const resp = await fetch('./trip-data.json');
-    tripData = await resp.json();
-    storedDocIds = new Set(await dbKeys('docs'));
-    $('appShell').classList.remove('hidden');
-    selectedDay = pickInitialDay();
-    renderAll();
+    // 2. Сразу показываем экран входа (чтобы не было белого экрана, пока качаются 29 МБ PDF)
+    $('lockScreen').classList.remove('hidden');
+    $('lockError').textContent = 'Загрузка офлайн-пакета (29 МБ)…';
+
+    let vaultBuf = null;
+    let vaultPromise = (async () => {
+      try {
+        const resp = await fetch('./vault.enc', { cache: 'no-store' });
+        if (!resp.ok) return null;
+        const total = Number(resp.headers.get('content-length') || 0);
+        if (resp.body && resp.body.getReader && total > 0) {
+          const reader = resp.body.getReader();
+          const chunks = [];
+          let loaded = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            loaded += value.length;
+            const mb = (loaded / 1024 / 1024).toFixed(1);
+            const totMb = (total / 1024 / 1024).toFixed(1);
+            $('lockError').textContent = `Загрузка документов: ${mb} / ${totMb} МБ…`;
+          }
+          const merged = new Uint8Array(loaded);
+          let off = 0;
+          for (const ch of chunks) {
+            merged.set(ch, off);
+            off += ch.length;
+          }
+          vaultBuf = merged.buffer;
+        } else {
+          vaultBuf = await resp.arrayBuffer();
+        }
+        if (vaultBuf && vaultBuf.byteLength > 44) {
+          hasEncryptedVault = true;
+          $('lockError').textContent = 'Готово! Введите пароль для открытия.';
+          return vaultBuf;
+        }
+      } catch (_) {}
+      return null;
+    })();
+
+    const tryUnlock = async () => {
+      const pass = $('lockPassword').value;
+      if (!pass) {
+        $('lockError').textContent = 'Введите пароль';
+        return;
+      }
+      if (!vaultBuf) {
+        $('lockError').textContent = 'Дождитесь окончания загрузки документов…';
+        await vaultPromise;
+      }
+      if (!vaultBuf) {
+        $('lockError').textContent = 'Не удалось загрузить файл поездки. Проверьте интернет/VPN и обновите страницу.';
+        return;
+      }
+      $('lockError').textContent = 'Расшифровка и сохранение 34 PDF на телефон…';
+      try {
+        const payload = await decryptBinaryVault(vaultBuf, pass);
+        unlockedVaultPass = pass;
+        await unpackDecryptedVault(payload, $('lockRemember').checked);
+      } catch (_) {
+        $('lockError').textContent = 'Неверный пароль. Попробуйте ещё раз.';
+      }
+    };
+    $('lockSubmit').addEventListener('click', tryUnlock);
+    $('lockPassword').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') tryUnlock();
+    });
+
+    // Если vault.enc нет (локальный режим разработки без шифрования) — открываем trip-data.json
+    const loadedVault = await vaultPromise;
+    if (!loadedVault) {
+      try {
+        const resp = await fetch('./trip-data.json');
+        if (resp.ok) {
+          tripData = await resp.json();
+          storedDocIds = new Set(await dbKeys('docs'));
+          $('lockScreen').classList.add('hidden');
+          $('appShell').classList.remove('hidden');
+          selectedDay = pickInitialDay();
+          renderAll();
+          return;
+        }
+      } catch (_) {}
+      $('lockError').textContent = 'Не удалось загрузить данные. Проверьте интернет или VPN и обновите страницу.';
+    }
   }
 
   init();
