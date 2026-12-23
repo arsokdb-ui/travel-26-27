@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Поездка 26–27 · Индия, Занзибар, ОАЭ</title>
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Поездка 26–27" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Экран входа по паролю (для зашифрованного пакета) -->
+  <div id="lockScreen" class="lock-screen hidden">
+    <div class="lock-card">
+      <div class="lock-icon">✈️</div>
+      <h1>Поездка 26–27</h1>
+      <p>Данные, визы и билеты защищены паролем и сохраняются на телефон для работы без интернета.</p>
+      <input id="lockPassword" class="lock-input" type="password" placeholder="Введите пароль" autocomplete="current-password" />
+      <label class="lock-remember">
+        <input id="lockRemember" type="checkbox" checked />
+        Запомнить на этом телефоне (для быстрого входа на границе)
+      </label>
+      <button id="lockSubmit" class="lock-btn">Открыть поездку</button>
+      <div id="lockError" class="lock-error"></div>
+    </div>
+  </div>
+
+  <!-- Основной интерфейс -->
+  <div id="appShell" class="hidden">
+    <header class="app-header">
+      <div class="header-top">
+        <div>
+          <div class="header-title" id="hdrTitle">Индия · Занзибар · ОАЭ</div>
+          <div class="header-sub">
+            <span id="hdrDates">25 дек — 18 янв</span>
+            <span id="netBadge" class="offline-pill">● Офлайн готов</span>
+          </div>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button id="syncQuickBtn" class="icon-btn" title="Синхронизация">🔄</button>
+          <button id="themeBtn" class="icon-btn" title="Тёмная/светлая тема">🌙</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="app-main">
+      <!-- Вкладка 1: План -->
+      <section id="tab-plan" class="tab-panel active">
+        <input id="planSearch" class="search-box" type="search" placeholder="Поиск по маршруту: рейс, отель, PNR, город…" />
+        <div id="dayStrip" class="day-strip"></div>
+        <div id="planContent"></div>
+      </section>
+
+      <!-- Вкладка 2: Деньги и карты -->
+      <section id="tab-money" class="tab-panel">
+        <div id="moneyAlerts"></div>
+        <div class="toggle-row">
+          <span>Учитывать оценку такси ОАЭ (~$210) в прогнозе *2503</span>
+          <input id="toggleUaeTaxi" type="checkbox" style="width:20px;height:20px;accent-color:var(--primary);" />
+        </div>
+        <div class="section-title">Карты и наличные (кассовый прогноз)</div>
+        <div id="cardsContainer"></div>
+        <div class="section-title">Все оплаты и календарь списаний</div>
+        <div id="payFilters" class="filter-row"></div>
+        <div id="paymentsContainer"></div>
+        <div class="section-title">Сводка по валютам</div>
+        <div id="currencySummary" class="card"></div>
+      </section>
+
+      <!-- Вкладка 3: Документы (офлайн) -->
+      <section id="tab-docs" class="tab-panel">
+        <div class="card card-ok" id="docsOfflineBanner" style="margin-bottom:12px;">
+          <div style="font-weight:700;">Офлайн-сейф документов</div>
+          <div id="docsStats" style="font-size:13px; margin-top:2px;">Проверка сохранённых файлов…</div>
+          <div class="chip-row" style="margin-top:8px;">
+            <button id="addDocBtn" class="action-chip primary">+ Добавить PDF / фото с телефона</button>
+            <input id="addDocInput" type="file" accept=".pdf,image/*" class="hidden" />
+          </div>
+        </div>
+        <div id="docOwnerFilters" class="filter-row"></div>
+        <div id="docTypeFilters" class="filter-row"></div>
+        <div id="docsContainer"></div>
+      </section>
+
+      <!-- Вкладка 4: Задачи и правила -->
+      <section id="tab-tasks" class="tab-panel">
+        <div class="section-title">Чек-лист перед вылетом и в пути</div>
+        <div id="tasksContainer"></div>
+        <div class="section-title">Визы, границы и ручная кладь</div>
+        <div id="rulesContainer"></div>
+      </section>
+
+      <!-- Вкладка 5: Контакты и настройки -->
+      <section id="tab-more" class="tab-panel">
+        <div class="section-title">Быстрая фраза водителю (если задержка на границе)</div>
+        <div class="card">
+          <div id="delayPhraseText" style="font-size:13.5px; color:var(--text-muted);"></div>
+          <div class="chip-row">
+            <button id="copyPhraseBtn" class="action-chip primary">📋 Скопировать на английском</button>
+          </div>
+        </div>
+        <div class="section-title">Экстренные номера и отели</div>
+        <div id="contactsContainer"></div>
+        <div class="section-title">Синхронизация между телефонами и резервная копия</div>
+        <div class="card" id="syncCard">
+          <div id="syncStatusText" style="font-size:13.5px; color:var(--text-muted); margin-bottom:10px;"></div>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+            <button id="syncNowBtn" class="btn btn-primary">🔄 Синхронизировать</button>
+            <button id="syncConfigBtn" class="btn">⚙️ Настроить облако</button>
+            <button id="exportStateBtn" class="btn">📤 Код для жены</button>
+            <button id="importStateBtn" class="btn">📥 Вставить код</button>
+          </div>
+          <div style="margin-top:10px; display:flex; gap:8px;">
+            <button id="lockAppBtn" class="btn btn-sm" style="flex:1;">🔒 Заблокировать</button>
+            <button id="resetStateBtn" class="btn btn-sm" style="flex:1; color:var(--danger);">↺ Сбросить правки</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Нижняя навигация -->
+    <nav class="bottom-nav">
+      <button class="nav-btn active" data-tab="plan">
+        <span class="nav-icon">🗓️</span>
+        <span>План</span>
+      </button>
+      <button class="nav-btn" data-tab="money">
+        <span class="nav-icon">💳</span>
+        <span>Деньги</span>
+        <span id="moneyNavBadge" class="nav-badge hidden">0</span>
+      </button>
+      <button class="nav-btn" data-tab="docs">
+        <span class="nav-icon">📄</span>
+        <span>Документы</span>
+      </button>
+      <button class="nav-btn" data-tab="tasks">
+        <span class="nav-icon">✅</span>
+        <span>Задачи</span>
+        <span id="tasksNavBadge" class="nav-badge hidden">0</span>
+      </button>
+      <button class="nav-btn" data-tab="more">
+        <span class="nav-icon">☎️</span>
+        <span>Связь</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Модальное окно -->
+  <div id="modalBackdrop" class="modal-backdrop">
+    <div id="modalSheet" class="modal-sheet"></div>
+  </div>
+
+  <!-- Тост -->
+  <div id="toast" class="toast"></div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

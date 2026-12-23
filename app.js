@@ -1,0 +1,1455 @@
+(() => {
+  'use strict';
+
+  // ===== КОНСТАНТЫ И СОСТОЯНИЕ =====
+  const DB_NAME = 'Travel2627Vault';
+  const DB_VERSION = 1;
+  const STATE_KEY = 'travel2627_user_state_v1';
+  const SYNC_CFG_KEY = 'travel2627_sync_cfg_v1';
+  const THEME_KEY = 'travel2627_theme';
+
+  let tripData = null;
+  let userState = createDefaultState();
+  let selectedDay = null;
+  let payFilter = 'pending';
+  let docOwnerFilter = 'all';
+  let docTypeFilter = 'all';
+  let unlockedVaultPass = null;
+  let hasEncryptedVault = false;
+  let storedDocIds = new Set();
+
+  function createDefaultState() {
+    return {
+      updatedAt: 0,
+      includeUaeTaxi: false,
+      cardBalances: {},     // { cardId: { balance, balanceKnown, updatedAt } }
+      paidOverrides: {},    // { paymentId: { status, actualAmount, paidDate, note } }
+      extraOps: [],         // [{ id, cardId, type: 'expense'|'topup', amount, title, date }]
+      tasksDone: {},        // { taskId: true }
+      customDocs: []        // [{ id, title, type, owner, day, meta, mime }]
+    };
+  }
+
+  // ===== INDEXED DB (для PDF, расшифрованных данных и файлов с телефона) =====
+  function openDB() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+        if (!db.objectStoreNames.contains('docs')) db.createObjectStore('docs');
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function dbGet(store, key) {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(store, 'readonly');
+      const req = tx.objectStore(store).get(key);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function dbSet(store, key, val) {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(store, 'readwrite');
+      tx.objectStore(store).put(val, key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  async function dbKeys(store) {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(store, 'readonly');
+      const req = tx.objectStore(store).getAllKeys();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function dbClear(store) {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(store, 'readwrite');
+      tx.objectStore(store).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  // ===== КРИПТОГРАФИЯ (AES-256-GCM + PBKDF2) =====
+  async function deriveKey(password, saltBytes) {
+    const enc = new TextEncoder();
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      enc.encode(password),
+      { name: 'PBKDF2' },
+      false,
+      ['deriveKey']
+    );
+    return crypto.subtle.deriveKey(
+      { name: 'PBKDF2', salt: saltBytes, iterations: 150000, hash: 'SHA-256' },
+      keyMaterial,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
+  }
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToB64(bytes) {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  async function decryptBinaryVault(arrayBuf, password) {
+    const bytes = new Uint8Array(arrayBuf);
+    const salt = bytes.slice(0, 16);
+    const iv = bytes.slice(16, 28);
+    const cipher = bytes.slice(28);
+    const key = await deriveKey(password, salt);
+    const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
+    const text = new TextDecoder().decode(plainBuf);
+    return JSON.parse(text);
+  }
+
+  async function decryptVaultEnvelope(envelope, password) {
+    const salt = b64ToBytes(envelope.salt);
+    const iv = b64ToBytes(envelope.iv);
+    const cipher = b64ToBytes(envelope.data);
+    const key = await deriveKey(password, salt);
+    const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
+    const text = new TextDecoder().decode(plainBuf);
+    return JSON.parse(text);
+  }
+
+  async function encryptJson(obj, password) {
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await deriveKey(password, salt);
+    const plain = new TextEncoder().encode(JSON.stringify(obj));
+    const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+    return {
+      v: 1,
+      salt: bytesToB64(salt),
+      iv: bytesToB64(iv),
+      data: bytesToB64(cipher)
+    };
+  }
+
+  // ===== УТИЛИТЫ =====
+  const $ = (id) => document.getElementById(id);
+
+  function esc(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function fmtMoney(amount, currency) {
+    const n = Number(amount || 0);
+    const abs = Math.abs(n);
+    const sign = n < 0 ? '−' : '';
+    const formatted = abs.toLocaleString('ru-RU', {
+      minimumFractionDigits: currency === 'RUB' ? 0 : 2,
+      maximumFractionDigits: 2
+    });
+    if (currency === 'USD') return `${sign}$${formatted}`;
+    if (currency === 'RUB') return `${sign}${formatted} ₽`;
+    if (currency === 'EUR') return `${sign}€${formatted}`;
+    if (currency === 'INR') return `${sign}₹${formatted}`;
+    return `${sign}${formatted} ${currency || ''}`.trim();
+  }
+
+  function showToast(msg, duration = 2600) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove('show'), duration);
+  }
+
+  function openModal(html) {
+    $('modalSheet').innerHTML = html;
+    $('modalBackdrop').classList.add('open');
+  }
+
+  function closeModal() {
+    $('modalBackdrop').classList.remove('open');
+  }
+
+  function loadUserState() {
+    try {
+      const raw = localStorage.getItem(STATE_KEY);
+      if (raw) userState = { ...createDefaultState(), ...JSON.parse(raw) };
+    } catch (_) {}
+  }
+
+  function saveUserState(triggerSync = true) {
+    userState.updatedAt = Date.now();
+    localStorage.setItem(STATE_KEY, JSON.stringify(userState));
+    if (triggerSync) syncPushSilent();
+  }
+
+  // ===== ФИНАНСОВАЯ МОДЕЛЬ И КАССОВЫЙ ПРОГНОЗ =====
+  function getCardState(card) {
+    const ov = userState.cardBalances[card.id];
+    if (ov) {
+      return {
+        ...card,
+        balance: Number(ov.balance),
+        balanceKnown: ov.balanceKnown !== false,
+        balanceDate: ov.updatedAt ? `Обновлено ${ov.updatedAt}` : card.balanceDate
+      };
+    }
+    return { ...card };
+  }
+
+  function getEffectivePayments() {
+    return tripData.payments.map((p) => {
+      const ov = userState.paidOverrides[p.id];
+      if (!ov) return { ...p };
+      return {
+        ...p,
+        status: ov.status || p.status,
+        actualAmount: ov.actualAmount != null ? Number(ov.actualAmount) : p.amount,
+        paidDate: ov.paidDate || p.dueLabel,
+        userNote: ov.note || ''
+      };
+    });
+  }
+
+  function computeCardForecast(card) {
+    const cs = getCardState(card);
+    const payments = getEffectivePayments()
+      .filter((p) => {
+        if (p.cardId !== card.id || p.status !== 'pending') return false;
+        if (p.optionalInForecast && !userState.includeUaeTaxi) return false;
+        return true;
+      })
+      .sort((a, b) => (a.dueDate || '').localeCompare(b.dueDate || ''));
+
+    let running = cs.balance;
+    let minRunning = cs.balance;
+    let firstShortfall = null;
+    let totalUpcoming = 0;
+
+    const ladder = payments.map((p) => {
+      totalUpcoming += Number(p.amount || 0);
+      running = Math.round((running - Number(p.amount || 0)) * 100) / 100;
+      if (running < minRunning) minRunning = running;
+      if (running < 0 && !firstShortfall) {
+        firstShortfall = {
+          payment: p,
+          shortBy: Math.abs(running)
+        };
+      }
+      return {
+        payment: p,
+        after: running
+      };
+    });
+
+    const totalDeficit = minRunning < 0 ? Math.abs(minRunning) : 0;
+    const ops = userState.extraOps.filter((o) => o.cardId === card.id);
+
+    return {
+      card: cs,
+      ladder,
+      totalUpcoming: Math.round(totalUpcoming * 100) / 100,
+      endBalance: running,
+      totalDeficit: Math.round(totalDeficit * 100) / 100,
+      firstShortfall,
+      ops
+    };
+  }
+
+  // ===== ОТРИСОВКА: ВКЛАДКА «ПЛАН» =====
+  function pickInitialDay() {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const match = tripData.days.find((d) => d.date === todayIso);
+    if (match) return match.date;
+    const next = tripData.days.find((d) => d.date >= todayIso);
+    return next ? next.date : tripData.days[0].date;
+  }
+
+  function renderPlan() {
+    const q = ($('planSearch').value || '').trim().toLowerCase();
+    const strip = $('dayStrip');
+    const content = $('planContent');
+
+    strip.innerHTML = tripData.days
+      .map(
+        (d) => `
+      <button class="day-chip ${d.date === selectedDay && !q ? 'active' : ''}" data-date="${d.date}">
+        <div class="day-chip-flag">${d.flag}</div>
+        <div class="day-chip-date">${esc(d.shortDate)}</div>
+        <div class="day-chip-wd">${esc(d.weekday)}</div>
+      </button>`
+      )
+      .join('');
+
+    strip.querySelectorAll('.day-chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        $('planSearch').value = '';
+        selectedDay = btn.dataset.date;
+        renderPlan();
+      });
+    });
+
+    if (q) {
+      const results = [];
+      for (const d of tripData.days) {
+        const hayDay = `${d.shortDate} ${d.city}`.toLowerCase();
+        const matchedEvents = d.events.filter((ev) =>
+          JSON.stringify(ev).toLowerCase().includes(q)
+        );
+        if (hayDay.includes(q) || matchedEvents.length) {
+          results.push({ day: d, events: matchedEvents.length ? matchedEvents : d.events });
+        }
+      }
+      if (!results.length) {
+        content.innerHTML = `<div class="card">Ничего не найдено по запросу «${esc(q)}».</div>`;
+        return;
+      }
+      content.innerHTML = results
+        .map(
+          ({ day, events }) => `
+        <div class="section-title">${day.flag} ${esc(day.shortDate)} (${esc(day.weekday)}) — ${esc(day.city)}</div>
+        ${events.map(renderEventCard).join('')}`
+        )
+        .join('');
+    } else {
+      const day = tripData.days.find((d) => d.date === selectedDay) || tripData.days[0];
+      const dayDocs = (day.docIds || [])
+        .map((id) => getAllDocs().find((doc) => doc.id === id))
+        .filter(Boolean);
+
+      content.innerHTML = `
+        <div class="day-banner">
+          <div>
+            <h2>${day.flag} ${esc(day.shortDate)}, ${esc(day.weekday)} — ${esc(day.city)}</h2>
+            <div class="day-banner-sub">Часовой пояс: ${esc(day.tz)}</div>
+          </div>
+        </div>
+        ${day.events.map(renderEventCard).join('')}
+        ${
+          dayDocs.length
+            ? `<div class="card">
+                <div style="font-weight:700; margin-bottom:6px;">📄 Документы этого дня</div>
+                <div class="chip-row">
+                  ${dayDocs
+                    .map(
+                      (doc) =>
+                        `<button class="action-chip primary" data-open-doc="${esc(doc.id)}">${
+                          storedDocIds.has(doc.id) ? '📄' : 'ℹ️'
+                        } ${esc(doc.title)}</button>`
+                    )
+                    .join('')}
+                </div>
+              </div>`
+            : ''
+        }
+      `;
+    }
+
+    bindCommonActions(content);
+  }
+
+  function renderEventCard(ev) {
+    const labels = {
+      flight: '✈️ Перелёт',
+      hotel: '🏨 Отель',
+      transfer: '🚕 Трансфер',
+      activity: '🧭 Программа',
+      alert: '⚠️ Важно',
+      task: '📌 Задача',
+      note: '🕒 Тайминг'
+    };
+    const label = labels[ev.type] || 'Событие';
+
+    let body = '';
+    if (ev.airline) body += `<div class="event-meta"><strong>${esc(ev.airline)}</strong></div>`;
+    if (ev.route) body += `<div class="event-meta">Маршрут: <strong>${esc(ev.route)}</strong></div>`;
+    if (ev.duration) body += `<div class="event-meta">В пути: ${esc(ev.duration)}</div>`;
+    if (ev.pnr) body += `<div class="event-meta">Код брони (PNR): <strong>${esc(ev.pnr)}</strong></div>`;
+    if (ev.order) body += `<div class="event-meta">Заказ: ${esc(ev.order)}</div>`;
+    if (ev.baggage) body += `<div class="event-meta">Багаж: ${esc(ev.baggage)}</div>`;
+    if (ev.address) body += `<div class="event-meta">Адрес: ${esc(ev.address)}</div>`;
+    if (ev.room) body += `<div class="event-meta">Номер: ${esc(ev.room)}</div>`;
+    if (ev.dates) body += `<div class="event-meta">Даты: ${esc(ev.dates)}</div>`;
+    if (ev.bookingId) body += `<div class="event-meta">Бронь: <strong>${esc(ev.bookingId)}</strong></div>`;
+    if (ev.paymentStatus) body += `<div class="event-meta">Оплата: <strong>${esc(ev.paymentStatus)}</strong></div>`;
+    if (ev.details) body += `<div class="event-meta">${esc(ev.details)}</div>`;
+    if (ev.notes) body += `<div class="event-meta">💡 ${esc(ev.notes)}</div>`;
+
+    const chips = [];
+    if (ev.pnr && !ev.pnr.includes('Скачать')) {
+      chips.push(`<button class="action-chip primary" data-copy="${esc(ev.pnr)}">📋 PNR ${esc(ev.pnr)}</button>`);
+    }
+    if (ev.bookingId) {
+      const numMatch = ev.bookingId.match(/\d{5,}/);
+      if (numMatch) {
+        chips.push(`<button class="action-chip" data-copy="${numMatch[0]}">📋 Номер ${numMatch[0]}</button>`);
+      }
+    }
+    if (ev.phone) {
+      const cleanTel = ev.phone.replace(/[^+\d]/g, '');
+      chips.push(`<a class="action-chip success" href="tel:${cleanTel}">📞 ${esc(ev.phone)}</a>`);
+    }
+    if (ev.address) {
+      const q = encodeURIComponent(ev.address);
+      chips.push(`<a class="action-chip" href="https://maps.google.com/?q=${q}" target="_blank" rel="noopener">📍 Карта</a>`);
+    }
+    if (ev.docIds && ev.docIds.length) {
+      ev.docIds.forEach((id) => {
+        const doc = getAllDocs().find((d) => d.id === id);
+        if (doc) {
+          chips.push(`<button class="action-chip primary" data-open-doc="${esc(id)}">📄 ${esc(doc.id)}</button>`);
+        }
+      });
+    }
+
+    return `
+      <div class="card event-card type-${esc(ev.type || 'note')}">
+        <div class="event-top">
+          <span class="event-badge">${label}</span>
+          <span class="event-time">${esc(ev.time || '')}</span>
+        </div>
+        <div class="event-title">${esc(ev.title)}</div>
+        ${body}
+        ${chips.length ? `<div class="chip-row">${chips.join('')}</div>` : ''}
+      </div>
+    `;
+  }
+
+  // ===== ОТРИСОВКА: ВКЛАДКА «ДЕНЬГИ И КАРТЫ» =====
+  function renderMoney() {
+    $('toggleUaeTaxi').checked = !!userState.includeUaeTaxi;
+
+    const forecasts = tripData.cards.map(computeCardForecast);
+    const alerts = [];
+
+    forecasts.forEach((f) => {
+      if (f.totalDeficit > 0) {
+        const first = f.firstShortfall;
+        const knownNote = f.card.balanceKnown ? '' : ' (баланс ещё не внесён)';
+        alerts.push(`
+          <div class="card card-alert" style="margin-bottom:10px;">
+            <div style="font-weight:800; color:var(--danger);">⚠️ ${esc(f.card.name)}: не хватает ${fmtMoney(f.totalDeficit, f.card.currency)}${knownNote}</div>
+            <div style="font-size:13px; margin-top:4px;">
+              Первая нехватка: <strong>${esc(first.payment.dueLabel)}</strong> — ${esc(first.payment.title)} (${fmtMoney(first.payment.amount, f.card.currency)}).
+              Нужно пополнить минимум на <strong>${fmtMoney(f.totalDeficit, f.card.currency)}</strong>.
+            </div>
+            <div class="chip-row">
+              <button class="action-chip danger" data-card-op="topup" data-card-id="${esc(f.card.id)}">+ Отметить пополнение</button>
+              <button class="action-chip" data-card-op="setbal" data-card-id="${esc(f.card.id)}">Задать баланс</button>
+            </div>
+          </div>
+        `);
+      }
+    });
+
+    $('moneyAlerts').innerHTML = alerts.join('');
+
+    // Бейдж на нижней навигации
+    const deficitCount = forecasts.filter((f) => f.totalDeficit > 0).length;
+    const moneyBadge = $('moneyNavBadge');
+    if (deficitCount > 0) {
+      moneyBadge.textContent = String(deficitCount);
+      moneyBadge.classList.remove('hidden');
+    } else {
+      moneyBadge.classList.add('hidden');
+    }
+
+    // Карточки карт
+    $('cardsContainer').innerHTML = forecasts
+      .map((f) => {
+        const { card, ladder, totalUpcoming, endBalance, totalDeficit, firstShortfall, ops } = f;
+        let statusHtml = '';
+        if (!card.balanceKnown && card.balance === 0) {
+          statusHtml = `<div class="wallet-status unknown">❔ Введите текущий баланс карты, чтобы видеть точный остаток. К оплате: ${fmtMoney(totalUpcoming, card.currency)}.</div>`;
+        } else if (totalDeficit > 0) {
+          statusHtml = `<div class="wallet-status deficit">⚠️ Не хватает ${fmtMoney(totalDeficit, card.currency)} (первая просадка: ${esc(firstShortfall.payment.dueLabel)} — ${esc(firstShortfall.payment.title)}). Итог после всех оплат: ${fmtMoney(endBalance, card.currency)}.</div>`;
+        } else {
+          statusHtml = `<div class="wallet-status ok">✅ На все запланированные оплаты (${fmtMoney(totalUpcoming, card.currency)}) хватает! Остаток после них: ${fmtMoney(endBalance, card.currency)}.</div>`;
+        }
+
+        const ladderHtml = ladder.length
+          ? `<div class="ladder">
+              <div style="font-size:12px; font-weight:700; color:var(--text-soft); margin-bottom:4px;">Очередь списаний с этой карты:</div>
+              ${ladder
+                .map(
+                  ({ payment, after }) => `
+                <div class="ladder-row">
+                  <div style="min-width:0;">
+                    <div style="font-weight:600;">${esc(payment.title)}</div>
+                    <div style="font-size:12px; color:var(--text-soft);">${esc(payment.dueLabel)} · ${esc(payment.origAmount || '')}</div>
+                  </div>
+                  <div style="text-align:right; flex-shrink:0;">
+                    <div style="font-weight:700;">−${fmtMoney(payment.amount, card.currency)}</div>
+                    <div class="ladder-after ${after < 0 ? 'neg' : 'pos'}">ост. ${fmtMoney(after, card.currency)}</div>
+                    <button class="btn btn-sm" style="margin-top:4px;" data-confirm-pay="${esc(payment.id)}">Оплачено ✓</button>
+                  </div>
+                </div>`
+                )
+                .join('')}
+            </div>`
+          : `<div style="margin-top:10px; font-size:13px; color:var(--success); font-weight:600;">Все запланированные списания по этой карте закрыты.</div>`;
+
+        const opsHtml = ops.length
+          ? `<div class="ladder">
+              <div style="font-size:12px; font-weight:700; color:var(--text-soft); margin-bottom:4px;">Ваши операции в пути:</div>
+              ${ops
+                .slice()
+                .reverse()
+                .map(
+                  (o) => `
+                <div class="ladder-row">
+                  <div>
+                    <div style="font-weight:600;">${o.type === 'topup' ? '➕' : '➖'} ${esc(o.title)}</div>
+                    <div style="font-size:11.5px; color:var(--text-soft);">${esc(o.date)}</div>
+                  </div>
+                  <div style="display:flex; align-items:center; gap:8px;">
+                    <strong style="color:${o.type === 'topup' ? 'var(--success)' : 'var(--danger)'};">
+                      ${o.type === 'topup' ? '+' : '−'}${fmtMoney(o.amount, card.currency)}
+                    </strong>
+                    <button class="btn btn-sm" data-del-op="${esc(o.id)}" title="Удалить">✕</button>
+                  </div>
+                </div>`
+                )
+                .join('')}
+            </div>`
+          : '';
+
+        return `
+          <div class="wallet-card" style="border-top: 4px solid ${esc(card.color)};">
+            <div class="wallet-head">
+              <div>
+                <div class="wallet-name">${esc(card.name)}</div>
+                <div class="wallet-mask">${esc(card.mask)} · ${esc(card.balanceDate)}</div>
+              </div>
+              <div class="wallet-balance">
+                <div class="wallet-amount">${card.balanceKnown || card.balance > 0 ? fmtMoney(card.balance, card.currency) : '—'}</div>
+              </div>
+            </div>
+            ${statusHtml}
+            ${card.warning ? `<div class="wallet-warning">ℹ️ ${esc(card.warning)}</div>` : ''}
+            <div class="wallet-actions">
+              <button class="btn btn-success" data-card-op="topup" data-card-id="${esc(card.id)}">+ Пополнить</button>
+              <button class="btn btn-danger" data-card-op="expense" data-card-id="${esc(card.id)}">− Расход</button>
+              <button class="btn" data-card-op="setbal" data-card-id="${esc(card.id)}">Баланс</button>
+            </div>
+            ${ladderHtml}
+            ${opsHtml}
+          </div>
+        `;
+      })
+      .join('');
+
+    // Фильтры списка платежей
+    const pFilters = [
+      { id: 'pending', label: 'Предстоящие' },
+      { id: 'paid', label: 'Оплачено' },
+      { id: 'all', label: 'Все активные' },
+      { id: 'archived', label: 'Архив (отмены)' }
+    ];
+    $('payFilters').innerHTML = pFilters
+      .map(
+        (f) => `<button class="filter-pill ${payFilter === f.id ? 'active' : ''}" data-pfilter="${f.id}">${f.label}</button>`
+      )
+      .join('');
+    $('payFilters').querySelectorAll('.filter-pill').forEach((b) => {
+      b.addEventListener('click', () => {
+        payFilter = b.dataset.pfilter;
+        renderMoney();
+      });
+    });
+
+    const allPay = getEffectivePayments();
+    const filtered = allPay.filter((p) => {
+      if (payFilter === 'pending') return p.status === 'pending';
+      if (payFilter === 'paid') return p.status === 'paid';
+      if (payFilter === 'archived') return p.status === 'archived';
+      return p.status !== 'archived';
+    });
+
+    $('paymentsContainer').innerHTML = filtered
+      .map((p) => {
+        const cardObj = tripData.cards.find((c) => c.id === p.cardId);
+        const cardName = cardObj ? cardObj.name : 'Прочие карты / оплачено ранее';
+        const statusLabel =
+          p.status === 'paid' ? 'Оплачено' : p.status === 'archived' ? 'Отменено' : 'Ожидает оплаты';
+        const statusCls =
+          p.status === 'paid' ? 'status-paid' : p.status === 'archived' ? 'status-archived' : 'status-pending';
+
+        return `
+          <div class="card">
+            <div class="pay-row">
+              <div>
+                <span class="status-tag ${statusCls}">${statusLabel}</span>
+                <span style="font-size:12px; color:var(--text-soft); margin-left:6px;">${esc(p.category)}</span>
+                <div style="font-weight:700; margin-top:4px;">${esc(p.title)}</div>
+                <div style="font-size:12.5px; color:var(--text-muted); margin-top:2px;">
+                  📅 ${esc(p.paidDate || p.dueLabel)} · 💳 ${esc(cardName)}
+                </div>
+                ${p.origAmount ? `<div style="font-size:12px; color:var(--text-soft);">Сумма по документу: ${esc(p.origAmount)}</div>` : ''}
+                ${p.cancelDeadline ? `<div style="font-size:12px; color:var(--warn);">Бесплатная отмена до: ${esc(p.cancelDeadline)}</div>` : ''}
+                ${p.note ? `<div style="font-size:12px; color:var(--text-soft); margin-top:3px;">${esc(p.note)}</div>` : ''}
+              </div>
+              <div style="text-align:right;">
+                <div class="pay-amount">${fmtMoney(p.actualAmount != null ? p.actualAmount : p.amount, p.currency)}</div>
+                ${
+                  p.status === 'pending'
+                    ? `<button class="btn btn-sm btn-primary" style="margin-top:8px;" data-confirm-pay="${esc(p.id)}">Оплачено ✓</button>`
+                    : p.status === 'paid' && userState.paidOverrides[p.id]
+                    ? `<button class="btn btn-sm" style="margin-top:8px;" data-undo-pay="${esc(p.id)}">Вернуть ↺</button>`
+                    : ''
+                }
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    // Сводка по валютам (без смешивания!)
+    const byCur = {};
+    allPay
+      .filter((p) => p.status !== 'archived' && !p.isSubscription)
+      .forEach((p) => {
+        const cur = p.currency || 'OTHER';
+        if (!byCur[cur]) byCur[cur] = { paid: 0, pending: 0 };
+        const val = Number(p.actualAmount != null ? p.actualAmount : p.amount || 0);
+        if (p.status === 'paid') byCur[cur].paid += val;
+        else byCur[cur].pending += val;
+      });
+
+    $('currencySummary').innerHTML = Object.entries(byCur)
+      .map(
+        ([cur, s]) => `
+        <div class="ladder-row">
+          <strong>${esc(cur)}</strong>
+          <div style="text-align:right;">
+            <span style="color:var(--success); font-weight:700;">Оплачено: ${fmtMoney(s.paid, cur)}</span><br/>
+            <span style="color:var(--warn); font-weight:700;">Осталось: ${fmtMoney(s.pending, cur)}</span>
+          </div>
+        </div>`
+      )
+      .join('');
+
+    // Привязка обработчиков на вкладке «Деньги»
+    const tabMoney = $('tab-money');
+    tabMoney.querySelectorAll('[data-card-op]').forEach((btn) => {
+      btn.addEventListener('click', () => openCardOpModal(btn.dataset.cardId, btn.dataset.cardOp));
+    });
+    tabMoney.querySelectorAll('[data-confirm-pay]').forEach((btn) => {
+      btn.addEventListener('click', () => openConfirmPaymentModal(btn.dataset.confirmPay));
+    });
+    tabMoney.querySelectorAll('[data-undo-pay]').forEach((btn) => {
+      btn.addEventListener('click', () => undoConfirmedPayment(btn.dataset.undoPay));
+    });
+    tabMoney.querySelectorAll('[data-del-op]').forEach((btn) => {
+      btn.addEventListener('click', () => deleteExtraOp(btn.dataset.delOp));
+    });
+  }
+
+  function openCardOpModal(cardId, opType) {
+    const card = getCardState(tripData.cards.find((c) => c.id === cardId));
+    const titles = {
+      topup: `Пополнение: ${card.name}`,
+      expense: `Непредвиденный расход: ${card.name}`,
+      setbal: `Задать баланс: ${card.name}`
+    };
+
+    const defaultAmt =
+      opType === 'setbal' ? card.balance : opType === 'topup' && card.recommendedTopUp ? card.recommendedTopUp : '';
+
+    openModal(`
+      <h3>${esc(titles[opType])}</h3>
+      <div style="font-size:13px; color:var(--text-soft); margin-bottom:12px;">
+        Текущий остаток: <strong>${fmtMoney(card.balance, card.currency)}</strong>
+      </div>
+      <div class="field">
+        <label>Сумма (${esc(card.currency)})</label>
+        <input id="opAmount" type="number" step="0.01" inputmode="decimal" value="${defaultAmt}" placeholder="Например: 100" />
+      </div>
+      ${
+        opType !== 'setbal'
+          ? `<div class="field">
+              <label>Комментарий</label>
+              <input id="opTitle" type="text" placeholder="${
+                opType === 'topup' ? 'Пополнение карты' : 'Например: такси, ужин, аптека'
+              }" />
+            </div>`
+          : ''
+      }
+      <div class="modal-actions">
+        <button class="btn" id="mCancel">Отмена</button>
+        <button class="btn btn-primary" id="mSave">Сохранить</button>
+      </div>
+    `);
+
+    $('mCancel').addEventListener('click', closeModal);
+    $('mSave').addEventListener('click', () => {
+      const val = parseFloat(($('opAmount').value || '').replace(',', '.'));
+      if (Number.isNaN(val) || (opType !== 'setbal' && val <= 0)) {
+        showToast('Введите корректную сумму');
+        return;
+      }
+      const nowLabel = new Date().toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
+      let newBal = card.balance;
+      if (opType === 'setbal') {
+        newBal = Math.round(val * 100) / 100;
+      } else if (opType === 'topup') {
+        newBal = Math.round((card.balance + val) * 100) / 100;
+        userState.extraOps.push({
+          id: 'op_' + Date.now(),
+          cardId,
+          type: 'topup',
+          amount: val,
+          title: ($('opTitle').value || '').trim() || 'Пополнение карты',
+          date: nowLabel
+        });
+      } else if (opType === 'expense') {
+        newBal = Math.round((card.balance - val) * 100) / 100;
+        userState.extraOps.push({
+          id: 'op_' + Date.now(),
+          cardId,
+          type: 'expense',
+          amount: val,
+          title: ($('opTitle').value || '').trim() || 'Непредвиденный расход',
+          date: nowLabel
+        });
+      }
+
+      userState.cardBalances[cardId] = {
+        balance: newBal,
+        balanceKnown: true,
+        updatedAt: nowLabel
+      };
+      saveUserState();
+      closeModal();
+      renderMoney();
+
+      // Проверка: если после расхода возник дефицит — сразу предупреждаем!
+      const updatedForecast = computeCardForecast(tripData.cards.find((c) => c.id === cardId));
+      if (opType === 'expense' && updatedForecast.totalDeficit > 0) {
+        const fs = updatedForecast.firstShortfall;
+        openModal(`
+          <h3 style="color:var(--danger);">⚠️ Не хватает денег на следующие оплаты!</h3>
+          <p style="font-size:14px; line-height:1.5;">
+            После расхода баланс карты <strong>${esc(card.name)}</strong> стал <strong>${fmtMoney(newBal, card.currency)}</strong>.<br/><br/>
+            Для оплаты <strong>${esc(fs.payment.title)}</strong> (${esc(fs.payment.dueLabel)}) не хватит денег.<br/>
+            Нужно пополнить карту минимум на <strong style="color:var(--danger);">${fmtMoney(updatedForecast.totalDeficit, card.currency)}</strong>.
+          </p>
+          <button class="btn btn-primary" style="width:100%;" id="mOkAlert">Понятно</button>
+        `);
+        $('mOkAlert').addEventListener('click', closeModal);
+      } else {
+        showToast(`Баланс обновлён: ${fmtMoney(newBal, card.currency)}`);
+      }
+    });
+  }
+
+  function openConfirmPaymentModal(paymentId) {
+    const pay = getEffectivePayments().find((p) => p.id === paymentId);
+    if (!pay) return;
+    const card = tripData.cards.find((c) => c.id === pay.cardId);
+    const cs = card ? getCardState(card) : null;
+
+    openModal(`
+      <h3>Подтвердить оплату</h3>
+      <div style="font-weight:700; margin-bottom:4px;">${esc(pay.title)}</div>
+      <div style="font-size:13px; color:var(--text-soft); margin-bottom:12px;">
+        Карта: ${esc(card ? card.name : 'другая')} · По плану: ${fmtMoney(pay.amount, pay.currency)}
+      </div>
+      <div class="field">
+        <label>Фактически списанная сумма (${esc(pay.currency)})</label>
+        <input id="cpAmount" type="number" step="0.01" inputmode="decimal" value="${pay.amount}" />
+      </div>
+      <div class="field">
+        <label>Дата списания</label>
+        <input id="cpDate" type="date" value="${new Date().toISOString().slice(0, 10)}" />
+      </div>
+      <div class="field">
+        <label>Комментарий (необязательно)</label>
+        <input id="cpNote" type="text" placeholder="Например: списано по курсу банка" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn" id="mCancel">Отмена</button>
+        <button class="btn btn-success" id="mConfirm">Подтвердить ✓</button>
+      </div>
+    `);
+
+    $('mCancel').addEventListener('click', closeModal);
+    $('mConfirm').addEventListener('click', () => {
+      const actual = parseFloat(($('cpAmount').value || '').replace(',', '.'));
+      if (Number.isNaN(actual) || actual < 0) {
+        showToast('Введите корректную сумму');
+        return;
+      }
+      const dateVal = $('cpDate').value || new Date().toISOString().slice(0, 10);
+      const niceDate = dateVal.split('-').reverse().slice(0, 2).join('.');
+      userState.paidOverrides[paymentId] = {
+        status: 'paid',
+        actualAmount: actual,
+        paidDate: `Оплачено ${niceDate}`,
+        note: ($('cpNote').value || '').trim()
+      };
+
+      if (cs) {
+        const newBal = Math.round((cs.balance - actual) * 100) / 100;
+        userState.cardBalances[card.id] = {
+          balance: newBal,
+          balanceKnown: true,
+          updatedAt: niceDate
+        };
+      }
+
+      saveUserState();
+      closeModal();
+      renderMoney();
+
+      if (card) {
+        const f = computeCardForecast(card);
+        if (f.totalDeficit === 0) {
+          showToast(`Оплачено! Остаток ${fmtMoney(f.card.balance, card.currency)} — на остальные хватает ✅`, 3500);
+        } else {
+          showToast(`Оплачено! Внимание: на следующие не хватает ${fmtMoney(f.totalDeficit, card.currency)}`, 4000);
+        }
+      } else {
+        showToast('Оплата подтверждена ✅');
+      }
+    });
+  }
+
+  function undoConfirmedPayment(paymentId) {
+    const ov = userState.paidOverrides[paymentId];
+    if (!ov) return;
+    const pay = tripData.payments.find((p) => p.id === paymentId);
+    if (pay && pay.cardId) {
+      const card = tripData.cards.find((c) => c.id === pay.cardId);
+      if (card) {
+        const cs = getCardState(card);
+        userState.cardBalances[card.id] = {
+          balance: Math.round((cs.balance + Number(ov.actualAmount || pay.amount)) * 100) / 100,
+          balanceKnown: true,
+          updatedAt: new Date().toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' })
+        };
+      }
+    }
+    delete userState.paidOverrides[paymentId];
+    saveUserState();
+    renderMoney();
+    showToast('Статус оплаты возвращён');
+  }
+
+  function deleteExtraOp(opId) {
+    const idx = userState.extraOps.findIndex((o) => o.id === opId);
+    if (idx === -1) return;
+    const op = userState.extraOps[idx];
+    const card = tripData.cards.find((c) => c.id === op.cardId);
+    if (card) {
+      const cs = getCardState(card);
+      const delta = op.type === 'topup' ? -op.amount : op.amount;
+      userState.cardBalances[card.id] = {
+        balance: Math.round((cs.balance + delta) * 100) / 100,
+        balanceKnown: true,
+        updatedAt: new Date().toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' })
+      };
+    }
+    userState.extraOps.splice(idx, 1);
+    saveUserState();
+    renderMoney();
+    showToast('Операция удалена, баланс скорректирован');
+  }
+
+  // ===== ОТРИСОВКА: ВКЛАДКА «ДОКУМЕНТЫ» =====
+  function getAllDocs() {
+    return [...tripData.documents, ...(userState.customDocs || [])];
+  }
+
+  function renderDocs() {
+    const allDocs = getAllDocs();
+    const savedCount = allDocs.filter((d) => storedDocIds.has(d.id)).length;
+    $('docsStats').textContent =
+      savedCount > 0
+        ? `Сохранено в памяти телефона: ${savedCount} из ${allDocs.length} файлов. Работают без интернета.`
+        : `Каталог из ${allDocs.length} документов загружен. PDF-файлы можно упаковать со мной на Маке или добавить прямо с телефона.`;
+
+    const owners = [
+      { id: 'all', label: 'Все' },
+      { id: 'denis', label: '👤 Денис' },
+      { id: 'nataliia', label: '👩 Наталия' },
+      { id: 'shared', label: '👥 Общие' }
+    ];
+    $('docOwnerFilters').innerHTML = owners
+      .map(
+        (o) => `<button class="filter-pill ${docOwnerFilter === o.id ? 'active' : ''}" data-owner="${o.id}">${o.label}</button>`
+      )
+      .join('');
+    $('docOwnerFilters').querySelectorAll('.filter-pill').forEach((b) => {
+      b.addEventListener('click', () => {
+        docOwnerFilter = b.dataset.owner;
+        renderDocs();
+      });
+    });
+
+    const types = ['all', 'Виза', 'Билет', 'Отель', 'Трансфер', 'Страховка'];
+    $('docTypeFilters').innerHTML = types
+      .map(
+        (t) =>
+          `<button class="filter-pill ${docTypeFilter === t ? 'active' : ''}" data-dtype="${t}">${
+            t === 'all' ? 'Все типы' : t
+          }</button>`
+      )
+      .join('');
+    $('docTypeFilters').querySelectorAll('.filter-pill').forEach((b) => {
+      b.addEventListener('click', () => {
+        docTypeFilter = b.dataset.dtype;
+        renderDocs();
+      });
+    });
+
+    const filtered = allDocs.filter((d) => {
+      if (docOwnerFilter !== 'all' && d.owner !== docOwnerFilter) return false;
+      if (docTypeFilter !== 'all' && d.type !== docTypeFilter) return false;
+      return true;
+    });
+
+    $('docsContainer').innerHTML = filtered
+      .map((d) => {
+        const hasBlob = storedDocIds.has(d.id);
+        const ownerTag = d.owner === 'denis' ? 'Денис' : d.owner === 'nataliia' ? 'Наталия' : 'Общий';
+        const statusCls = d.status === 'missing' ? 'card-warn' : d.status === 'warning' ? 'card-warn' : '';
+        return `
+          <div class="card ${statusCls}">
+            <div class="doc-item">
+              <div style="min-width:0;">
+                <div style="font-size:11.5px; color:var(--text-soft); font-weight:700;">
+                  ${esc(d.type)} · ${esc(ownerTag)} · ${esc(d.day || '')}
+                </div>
+                <div class="doc-title">${esc(d.title)}</div>
+                <div class="doc-meta">${esc(d.meta || '')}</div>
+              </div>
+              <div style="flex-shrink:0;">
+                ${
+                  hasBlob
+                    ? `<button class="btn btn-sm btn-primary" data-open-doc="${esc(d.id)}">Открыть</button>`
+                    : `<button class="btn btn-sm" data-open-doc="${esc(d.id)}">Инфо</button>`
+                }
+              </div>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    bindCommonActions($('docsContainer'));
+  }
+
+  async function openDocument(docId) {
+    const doc = getAllDocs().find((d) => d.id === docId);
+    const stored = await dbGet('docs', docId);
+    if (stored && stored.bytes) {
+      const blob = new Blob([stored.bytes], { type: stored.mime || 'application/pdf' });
+      const url = URL.createObjectURL(blob);
+      const win = window.open(url, '_blank');
+      if (!win) {
+        openModal(`
+          <h3>${esc(doc ? doc.title : docId)}</h3>
+          <p style="font-size:13.5px; color:var(--text-muted);">Нажмите ниже, чтобы открыть сохранённый файл в полноэкранном просмотрщике:</p>
+          <a class="btn btn-primary" style="width:100%; text-decoration:none; margin-bottom:10px;" href="${url}" target="_blank" rel="noopener">📄 Открыть файл</a>
+          <button class="btn" style="width:100%;" id="mCloseDoc">Закрыть</button>
+        `);
+        $('mCloseDoc').addEventListener('click', closeModal);
+      }
+      return;
+    }
+
+    openModal(`
+      <h3>${esc(doc ? doc.title : docId)}</h3>
+      <p style="font-size:14px; color:var(--text-muted);">${esc(doc?.meta || 'Файл ещё не прикреплён к офлайн-сейфу.')}</p>
+      <div style="font-size:12.5px; color:var(--text-soft); margin-bottom:14px;">
+        Вы можете прикрепить этот PDF или фото прямо с телефона (или упаковать все файлы с Мака).
+      </div>
+      <div class="modal-actions">
+        <button class="btn" id="mCancel">Закрыть</button>
+        <button class="btn btn-primary" id="mAttach">Прикрепить файл</button>
+      </div>
+    `);
+    $('mCancel').addEventListener('click', closeModal);
+    $('mAttach').addEventListener('click', () => {
+      closeModal();
+      const input = $('addDocInput');
+      input.dataset.targetDocId = docId;
+      input.click();
+    });
+  }
+
+  // ===== ОТРИСОВКА: ВКЛАДКА «ЗАДАЧИ И ПРАВИЛА» =====
+  function renderTasks() {
+    const tasks = tripData.tasks;
+    const undoneUrgent = tasks.filter((t) => t.urgent && !userState.tasksDone[t.id]).length;
+    const badge = $('tasksNavBadge');
+    if (undoneUrgent > 0) {
+      badge.textContent = String(undoneUrgent);
+      badge.classList.remove('hidden');
+    } else {
+      badge.classList.add('hidden');
+    }
+
+    $('tasksContainer').innerHTML = tasks
+      .map((t) => {
+        const done = !!userState.tasksDone[t.id];
+        return `
+          <div class="card ${t.urgent && !done ? 'card-warn' : ''} ${done ? 'task-done' : ''}">
+            <label class="task-row">
+              <input class="task-check" type="checkbox" data-task-id="${esc(t.id)}" ${done ? 'checked' : ''} />
+              <div>
+                <div style="font-size:11.5px; font-weight:700; color:${t.urgent && !done ? 'var(--danger)' : 'var(--text-soft)'};">${esc(t.due)}</div>
+                <div class="task-title" style="font-weight:700;">${esc(t.title)}</div>
+                <div style="font-size:13px; color:var(--text-muted); margin-top:2px;">${esc(t.note)}</div>
+              </div>
+            </label>
+          </div>
+        `;
+      })
+      .join('');
+
+    $('tasksContainer').querySelectorAll('[data-task-id]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        userState.tasksDone[cb.dataset.taskId] = cb.checked;
+        saveUserState();
+        renderTasks();
+      });
+    });
+
+    $('rulesContainer').innerHTML = tripData.rules
+      .map(
+        (r) => `
+        <div class="card">
+          <div style="font-weight:700; margin-bottom:4px;">${esc(r.country)}</div>
+          <div style="font-size:13.5px; color:var(--text-muted);">${esc(r.text)}</div>
+        </div>`
+      )
+      .join('');
+  }
+
+  // ===== ОТРИСОВКА: ВКЛАДКА «СВЯЗЬ И НАСТРОЙКИ» =====
+  function renderMore() {
+    $('delayPhraseText').textContent = tripData.meta.delayPhraseEn;
+
+    const grouped = {};
+    tripData.contacts.forEach((c) => {
+      if (!grouped[c.group]) grouped[c.group] = [];
+      grouped[c.group].push(c);
+    });
+
+    $('contactsContainer').innerHTML = Object.entries(grouped)
+      .map(
+        ([group, items]) => `
+        <div class="card">
+          <div style="font-weight:700; margin-bottom:6px; color:var(--primary);">${esc(group)}</div>
+          ${items
+            .map(
+              (c) => `
+            <div class="contact-row">
+              <div>
+                <div style="font-weight:700;">${esc(c.name)}</div>
+                <div style="font-size:12px; color:var(--text-soft);">${esc(c.note || '')}</div>
+              </div>
+              <a class="call-btn" href="tel:${esc(c.phone)}">📞 ${esc(c.display)}</a>
+            </div>`
+            )
+            .join('')}
+        </div>`
+      )
+      .join('');
+
+    updateSyncStatusUI();
+  }
+
+  // ===== СИНХРОНИЗАЦИЯ (Облако + Ручной код для жены) =====
+  function getSyncCfg() {
+    try {
+      return JSON.parse(localStorage.getItem(SYNC_CFG_KEY) || 'null');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function updateSyncStatusUI() {
+    const cfg = getSyncCfg();
+    const el = $('syncStatusText');
+    if (cfg && cfg.url) {
+      el.innerHTML = `Облачная синхронизация <strong>подключена</strong>. Изменения балансов, оплат и задач автоматически синхронизируются между вашими телефонами при наличии интернета.`;
+    } else {
+      el.innerHTML = `Облако пока не подключено — все изменения хранятся на телефоне. Вы можете подключить облачную синхронизацию или передать актуальные балансы жене кнопкой «Код для жены».`;
+    }
+  }
+
+  async function syncPushSilent() {
+    const cfg = getSyncCfg();
+    if (!cfg || !cfg.url || !navigator.onLine) return;
+    try {
+      const payload = unlockedVaultPass ? await encryptJson(userState, unlockedVaultPass) : userState;
+      const headers = { 'Content-Type': 'application/json' };
+      if (cfg.token) headers['Authorization'] = `Bearer ${cfg.token}`;
+      await fetch(cfg.url, {
+        method: cfg.method || 'PUT',
+        headers,
+        body: JSON.stringify(payload)
+      });
+    } catch (_) {}
+  }
+
+  async function syncNow() {
+    const cfg = getSyncCfg();
+    if (!cfg || !cfg.url) {
+      showToast('Сначала настройте облако или используйте «Код для жены»');
+      return;
+    }
+    if (!navigator.onLine) {
+      showToast('Сейчас нет интернета — работаем в офлайне');
+      return;
+    }
+    try {
+      const headers = {};
+      if (cfg.token) headers['Authorization'] = `Bearer ${cfg.token}`;
+      const resp = await fetch(cfg.url, { headers, cache: 'no-store' });
+      if (resp.ok) {
+        let remote = await resp.json();
+        if (remote && remote.iv && remote.data && unlockedVaultPass) {
+          remote = await decryptVaultEnvelope(remote, unlockedVaultPass);
+        }
+        if (remote && Number(remote.updatedAt || 0) > Number(userState.updatedAt || 0)) {
+          userState = { ...createDefaultState(), ...remote };
+          saveUserState(false);
+          renderAll();
+          showToast('Данные обновлены из облака ✅');
+          return;
+        }
+      }
+      await syncPushSilent();
+      showToast('Синхронизация выполнена ✅');
+    } catch (e) {
+      showToast('Не удалось синхронизироваться — проверьте сеть');
+    }
+  }
+
+  function openSyncConfigModal() {
+    const cfg = getSyncCfg() || { url: '', token: '' };
+    openModal(`
+      <h3>Настройка облачной синхронизации</h3>
+      <p style="font-size:13px; color:var(--text-muted); margin-top:0;">
+        Оба телефона (твой и жены) указывают один адрес и ключ — после этого балансы, оплаты и галочки задач синхронизируются автоматически.
+      </p>
+      <div class="field">
+        <label>URL хранилища</label>
+        <input id="scUrl" type="url" value="${esc(cfg.url)}" placeholder="https://..." />
+      </div>
+      <div class="field">
+        <label>Секретный ключ доступа (если требуется)</label>
+        <input id="scToken" type="password" value="${esc(cfg.token)}" placeholder="Токен" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn" id="mCancel">Отмена</button>
+        <button class="btn btn-primary" id="mSave">Сохранить</button>
+      </div>
+    `);
+    $('mCancel').addEventListener('click', closeModal);
+    $('mSave').addEventListener('click', () => {
+      const url = ($('scUrl').value || '').trim();
+      const token = ($('scToken').value || '').trim();
+      if (!url) {
+        localStorage.removeItem(SYNC_CFG_KEY);
+        showToast('Облако отключено');
+      } else {
+        localStorage.setItem(SYNC_CFG_KEY, JSON.stringify({ url, token }));
+        showToast('Облако подключено ✅');
+      }
+      closeModal();
+      updateSyncStatusUI();
+    });
+  }
+
+  // ===== ОБЩИЕ ОБРАБОТЧИКИ =====
+  function bindCommonActions(root) {
+    root.querySelectorAll('[data-copy]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(btn.dataset.copy);
+          showToast(`Скопировано: ${btn.dataset.copy}`);
+        } catch (_) {
+          showToast(btn.dataset.copy);
+        }
+      });
+    });
+    root.querySelectorAll('[data-open-doc]').forEach((btn) => {
+      btn.addEventListener('click', () => openDocument(btn.dataset.openDoc));
+    });
+  }
+
+  function renderAll() {
+    $('hdrTitle').textContent = tripData.meta.title;
+    $('hdrDates').textContent = tripData.meta.dateRange;
+    renderPlan();
+    renderMoney();
+    renderDocs();
+    renderTasks();
+    renderMore();
+  }
+
+  function updateNetworkBadge() {
+    const el = $('netBadge');
+    if (navigator.onLine) {
+      el.textContent = '● Офлайн готов';
+      el.classList.remove('is-offline');
+    } else {
+      el.textContent = '✈️ Авиарежим · Офлайн';
+      el.classList.add('is-offline');
+    }
+  }
+
+  // ===== ЗАПУСК И РАЗБЛОКИРОВКА =====
+  async function unpackDecryptedVault(payload, remember) {
+    tripData = payload.tripData || payload;
+    if (payload.docs && typeof payload.docs === 'object') {
+      for (const [docId, item] of Object.entries(payload.docs)) {
+        await dbSet('docs', docId, {
+          mime: item.mime || 'application/pdf',
+          bytes: b64ToBytes(item.b64)
+        });
+      }
+    }
+    if (remember) {
+      await dbSet('kv', 'cachedTripData', tripData);
+    }
+    storedDocIds = new Set(await dbKeys('docs'));
+    $('lockScreen').classList.add('hidden');
+    $('appShell').classList.remove('hidden');
+    selectedDay = pickInitialDay();
+    renderAll();
+  }
+
+  async function init() {
+    // Тема
+    if (localStorage.getItem(THEME_KEY) === 'dark') {
+      document.body.classList.add('dark');
+    }
+
+    // Service Worker
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    }
+
+    window.addEventListener('online', updateNetworkBadge);
+    window.addEventListener('offline', updateNetworkBadge);
+    updateNetworkBadge();
+    loadUserState();
+
+    // Навигация
+    document.querySelectorAll('.nav-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.nav-btn').forEach((b) => b.classList.remove('active'));
+        document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+        btn.classList.add('active');
+        $('tab-' + btn.dataset.tab).classList.add('active');
+        window.scrollTo({ top: 0, behavior: 'instant' });
+      });
+    });
+
+    $('planSearch').addEventListener('input', renderPlan);
+    $('toggleUaeTaxi').addEventListener('change', (e) => {
+      userState.includeUaeTaxi = e.target.checked;
+      saveUserState();
+      renderMoney();
+    });
+
+    $('themeBtn').addEventListener('click', () => {
+      document.body.classList.toggle('dark');
+      localStorage.setItem(THEME_KEY, document.body.classList.contains('dark') ? 'dark' : 'light');
+    });
+
+    $('syncQuickBtn').addEventListener('click', syncNow);
+    $('syncNowBtn').addEventListener('click', syncNow);
+    $('syncConfigBtn').addEventListener('click', openSyncConfigModal);
+
+    $('copyPhraseBtn').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(tripData.meta.delayPhraseEn);
+        showToast('Фраза скопирована 📋');
+      } catch (_) {
+        showToast('Скопируйте текст вручную');
+      }
+    });
+
+    $('exportStateBtn').addEventListener('click', async () => {
+      const code = btoa(unescape(encodeURIComponent(JSON.stringify(userState))));
+      try {
+        await navigator.clipboard.writeText(code);
+        showToast('Код состояния скопирован! Отправьте его жене 📋', 3500);
+      } catch (_) {
+        openModal(`
+          <h3>Код состояния для жены</h3>
+          <textarea rows="5" style="width:100%;font-size:12px;">${esc(code)}</textarea>
+          <button class="btn btn-primary" style="width:100%;margin-top:10px;" id="mOk">Готово</button>
+        `);
+        $('mOk').addEventListener('click', closeModal);
+      }
+    });
+
+    $('importStateBtn').addEventListener('click', () => {
+      openModal(`
+        <h3>Вставить код от мужа / жены</h3>
+        <div class="field">
+          <label>Вставьте скопированный код состояния</label>
+          <textarea id="impCode" rows="4" placeholder="Вставьте сюда…"></textarea>
+        </div>
+        <div class="modal-actions">
+          <button class="btn" id="mCancel">Отмена</button>
+          <button class="btn btn-primary" id="mImp">Применить</button>
+        </div>
+      `);
+      $('mCancel').addEventListener('click', closeModal);
+      $('mImp').addEventListener('click', () => {
+        try {
+          const raw = ($('impCode').value || '').trim();
+          const parsed = JSON.parse(decodeURIComponent(escape(atob(raw))));
+          userState = { ...createDefaultState(), ...parsed };
+          saveUserState(false);
+          closeModal();
+          renderAll();
+          showToast('Балансы и отметки обновлены ✅');
+        } catch (_) {
+          showToast('Неверный код — проверьте, что скопировали целиком');
+        }
+      });
+    });
+
+    $('lockAppBtn').addEventListener('click', async () => {
+      if (!hasEncryptedVault) {
+        showToast('В режиме без пароля блокировка отключена');
+        return;
+      }
+      await dbSet('kv', 'cachedTripData', null);
+      unlockedVaultPass = null;
+      location.reload();
+    });
+
+    $('resetStateBtn').addEventListener('click', () => {
+      if (!confirm('Сбросить все локальные правки балансов и галочек к исходным данным?')) return;
+      userState = createDefaultState();
+      saveUserState(false);
+      renderAll();
+      showToast('Правки сброшены');
+    });
+
+    $('addDocBtn').addEventListener('click', () => {
+      const input = $('addDocInput');
+      delete input.dataset.targetDocId;
+      input.click();
+    });
+
+    $('addDocInput').addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const targetId = e.target.dataset.targetDocId;
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const id = targetId || 'USER_' + Date.now();
+      await dbSet('docs', id, { mime: file.type || 'application/pdf', bytes: buf });
+      if (!targetId) {
+        userState.customDocs.push({
+          id,
+          title: file.name.replace(/\.[^.]+$/, ''),
+          type: 'Виза',
+          owner: 'shared',
+          day: 'Добавлено с телефона',
+          status: 'ready',
+          meta: `${(file.size / 1024).toFixed(0)} КБ · сохранено в офлайне`
+        });
+        saveUserState(false);
+      }
+      storedDocIds = new Set(await dbKeys('docs'));
+      e.target.value = '';
+      renderDocs();
+      showToast('Файл сохранён в офлайн-сейф ✅');
+    });
+
+    $('modalBackdrop').addEventListener('click', (e) => {
+      if (e.target === $('modalBackdrop')) closeModal();
+    });
+
+    // Проверяем, есть ли зашифрованный vault.enc (бинарный формат)
+    let vaultBuf = null;
+    try {
+      const resp = await fetch('./vault.enc', { cache: 'no-store' });
+      if (resp.ok) {
+        vaultBuf = await resp.arrayBuffer();
+        if (vaultBuf && vaultBuf.byteLength > 44) {
+          hasEncryptedVault = true;
+        }
+      }
+    } catch (_) {}
+
+    if (hasEncryptedVault && vaultBuf) {
+      const cached = await dbGet('kv', 'cachedTripData');
+      if (cached) {
+        await unpackDecryptedVault(cached, false);
+        return;
+      }
+      $('lockScreen').classList.remove('hidden');
+      const tryUnlock = async () => {
+        const pass = $('lockPassword').value;
+        if (!pass) {
+          $('lockError').textContent = 'Введите пароль';
+          return;
+        }
+        $('lockError').textContent = 'Расшифровка и сохранение документов…';
+        try {
+          const payload = await decryptBinaryVault(vaultBuf, pass);
+          unlockedVaultPass = pass;
+          await unpackDecryptedVault(payload, $('lockRemember').checked);
+        } catch (_) {
+          $('lockError').textContent = 'Неверный пароль. Попробуйте ещё раз.';
+        }
+      };
+      $('lockSubmit').addEventListener('click', tryUnlock);
+      $('lockPassword').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') tryUnlock();
+      });
+      return;
+    }
+
+    // Локальный незашифрованный режим разработки (trip-data.json)
+    const resp = await fetch('./trip-data.json');
+    tripData = await resp.json();
+    storedDocIds = new Set(await dbKeys('docs'));
+    $('appShell').classList.remove('hidden');
+    selectedDay = pickInitialDay();
+    renderAll();
+  }
+
+  init();
+})();
