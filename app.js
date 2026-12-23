@@ -4,7 +4,7 @@
   // ===== КОНСТАНТЫ И СОСТОЯНИЕ =====
   const DB_NAME = 'Travel2627Vault';
   const DB_VERSION = 1;
-  const VAULT_VERSION = '2026-12-23-v7';
+  const VAULT_VERSION = '2026-12-23-v8';
   const STATE_KEY = 'travel2627_user_state_v1';
   const SYNC_CFG_KEY = 'travel2627_sync_cfg_v1';
   const THEME_KEY = 'travel2627_theme';
