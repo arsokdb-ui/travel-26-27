@@ -1810,7 +1810,10 @@
     });
 
     // 1. Сначала проверяем локальный офлайн-кэш — если уже входили, открываем мгновенно!
-    const cached = await dbGet('kv', 'cachedTripData');
+    let cached = null;
+    try {
+      cached = await dbGet('kv', 'cachedTripData');
+    } catch (_) {}
     if (cached) {
       hasEncryptedVault = true;
       await unpackDecryptedVault(cached, false);
@@ -1906,5 +1909,8 @@
     }
   }
 
-  init();
+  init().catch((err) => {
+    const el = document.getElementById('lockError');
+    if (el) el.textContent = 'Ошибка запуска: ' + (err && err.message ? err.message : String(err));
+  });
 })();

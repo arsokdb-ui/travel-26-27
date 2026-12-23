@@ -1,15 +1,13 @@
-const CACHE_NAME = 'travel-26-27-v3';
+const CACHE_NAME = 'travel-26-27-v4';
 const ASSETS = [
   './',
   './index.html',
-  './styles.css',
-  './app.js',
+  './styles.css?v=4',
+  './app.js?v=4',
   './manifest.json',
   './icon.svg',
   './icon-192.png',
-  './icon-512.png',
-  './vault.enc',
-  './trip-data.json'
+  './icon-512.png'
 ];
 
 self.addEventListener('install', (event) => {
@@ -35,23 +33,22 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+// Network-First: с интернетом всегда берём свежее обновление, без интернета — мгновенно из кэша
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.endsWith('vault.enc')) return;
 
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      const networkFetch = fetch(event.request)
-        .then((resp) => {
-          if (resp && resp.ok) {
-            const copy = resp.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-          }
-          return resp;
-        })
-        .catch(() => cached);
-      return cached || networkFetch;
-    })
+    fetch(event.request)
+      .then((resp) => {
+        if (resp && resp.ok) {
+          const copy = resp.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+        }
+        return resp;
+      })
+      .catch(() => caches.match(event.request))
   );
 });
