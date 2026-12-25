@@ -4,7 +4,7 @@
   // ===== КОНСТАНТЫ И СОСТОЯНИЕ =====
   const DB_NAME = 'Travel2627Vault';
   const DB_VERSION = 1;
-  const VAULT_VERSION = '2026-12-23-v9';
+  const VAULT_VERSION = '2026-12-25-v10';
   const STATE_KEY = 'travel2627_user_state_v1';
   const SYNC_CFG_KEY = 'travel2627_sync_cfg_v1';
   const THEME_KEY = 'travel2627_theme';
@@ -19,6 +19,20 @@
   let hasEncryptedVault = false;
   let storedDocIds = new Set();
 
+  function createDefaultMedical() {
+    return {
+      selectedPlan: null,       // null | 'A' | 'B'
+      agreedWithDoctor: false,
+      recipeReceived: false,
+      purchased: false,
+      tabletsCount: '',
+      startDate: '',
+      confirmedScheme: '',
+      courseCompleted: false,
+      kit: {}
+    };
+  }
+
   function createDefaultState() {
     return {
       updatedAt: 0,
@@ -30,7 +44,8 @@
       dayNotes: {},         // { 'YYYY-MM-DD': [{ id, title, details, time }] }
       extraOps: [],         // [{ id, cardId, type: 'expense'|'topup', amount, title, date }]
       tasksDone: {},        // { taskId: true }
-      customDocs: []        // [{ id, title, type, owner, day, meta, mime }]
+      customDocs: [],       // [{ id, title, type, owner, day, meta, mime }]
+      medical: createDefaultMedical()
     };
   }
 
@@ -211,7 +226,18 @@
   function loadUserState() {
     try {
       const raw = localStorage.getItem(STATE_KEY);
-      if (raw) userState = { ...createDefaultState(), ...JSON.parse(raw) };
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        userState = {
+          ...createDefaultState(),
+          ...parsed,
+          medical: {
+            ...createDefaultMedical(),
+            ...(parsed.medical || {}),
+            kit: { ...((parsed.medical && parsed.medical.kit) || {}) }
+          }
+        };
+      }
     } catch (_) {}
   }
 
@@ -1274,7 +1300,7 @@
       });
     });
 
-    const types = ['all', 'Виза', 'Билет', 'Отель', 'Трансфер', 'Страховка'];
+    const types = ['all', 'Виза', 'Билет', 'Отель', 'Трансфер', 'Страховка', 'Медицина'];
     $('docTypeFilters').innerHTML = types
       .map(
         (t) =>
@@ -1306,7 +1332,7 @@
             <div class="doc-item">
               <div style="min-width:0;">
                 <div style="font-size:11.5px; color:var(--text-soft); font-weight:700;">
-                  ${esc(d.type)} · ${esc(ownerTag)} · ${esc(d.day || '')}
+                  ${esc(d.type)} · ${esc(ownerTag)} · ${esc(d.day || '')}${d.privateDoc ? ' · 🔒 Личное' : ''}
                 </div>
                 <div class="doc-title">${esc(d.title)}</div>
                 <div class="doc-meta">${esc(d.meta || '')}</div>
@@ -1403,12 +1429,292 @@
     });
   }
 
+  // ===== МЕДИЦИНСКИЙ МОДУЛЬ И ГИБКИЙ ЧЕК-ЛИСТ ЛЕКАРСТВ / АПТЕЧКИ =====
+  function getMedState() {
+    if (!userState.medical) userState.medical = createDefaultMedical();
+    if (!userState.medical.kit) userState.medical.kit = {};
+    return userState.medical;
+  }
+
+  function renderMedical() {
+    const container = $('medicalContainer');
+    if (!container || !tripData.medical) return;
+    const med = tripData.medical;
+    const ms = getMedState();
+    const sel = ms.selectedPlan; // null | 'A' | 'B'
+    const isPurchased = !!(sel && ms.purchased);
+
+    const parentStatusHtml = isPurchased
+      ? `<span class="status-tag status-paid">✅ Выполнено — куплен План ${sel}</span>`
+      : sel
+      ? `<span class="status-tag status-pending">Выбран План ${sel} — ожидает покупки</span>`
+      : `<span class="status-tag status-pending">Ожидает выбора и покупки</span>`;
+
+    const renderPlanCard = (planKey) => {
+      const plan = med.plans[planKey];
+      const isSelected = sel === planKey;
+      const isOtherSelected = sel && sel !== planKey;
+      const isInactive = isOtherSelected;
+
+      let stateCls = '';
+      if (isSelected && ms.purchased) stateCls = 'purchased';
+      else if (isSelected) stateCls = 'selected';
+      else if (isInactive) stateCls = 'inactive';
+
+      let badgeHtml = '';
+      if (isSelected && ms.purchased) {
+        badgeHtml = `<span class="status-tag status-paid">✅ Куплен (выбран)</span>`;
+      } else if (isSelected) {
+        badgeHtml = `<span class="status-tag" style="background:var(--primary-soft);color:var(--primary);">Выбран</span>`;
+      } else if (isOtherSelected && ms.purchased) {
+        badgeHtml = `<span class="status-tag status-archived">Не выбран / неактуален</span>`;
+      } else if (isOtherSelected) {
+        badgeHtml = `<span class="status-tag status-archived">Не выбран</span>`;
+      } else {
+        badgeHtml = `<span class="status-tag status-pending">${esc(plan.badge)}</span>`;
+      }
+
+      let actionButtons = '';
+      if (!sel) {
+        actionButtons = `
+          <div class="chip-row" style="margin-top:8px;">
+            <button class="btn btn-sm btn-primary" data-med-select="${planKey}">Выбрать План ${planKey}</button>
+            <button class="btn btn-sm btn-success" data-med-buy="${planKey}">Отметить покупку (${planKey}) ✓</button>
+          </div>`;
+      } else if (isSelected) {
+        actionButtons = `
+          <div class="chip-row" style="margin-top:8px;">
+            <button class="btn btn-sm" data-med-reset="1">↺ Отменить / сменить выбор</button>
+          </div>`;
+      } else if (isOtherSelected && !ms.purchased) {
+        actionButtons = `
+          <div class="chip-row" style="margin-top:8px;">
+            <button class="btn btn-sm" data-med-select="${planKey}">Переключить на План ${planKey}</button>
+          </div>`;
+      } else {
+        actionButtons = `
+          <div style="font-size:12px; color:var(--text-soft); margin-top:6px;">
+            Заблокирован, пока отмечена покупка Плана ${sel}. Чтобы выбрать этот вариант, сначала нажмите «Отменить / сменить выбор» у Плана ${sel}.
+          </div>`;
+      }
+
+      return `
+        <div class="med-plan ${stateCls}">
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap;">
+            <div style="font-weight:700; font-size:14.5px;">${esc(plan.name)}</div>
+            ${badgeHtml}
+          </div>
+          <div style="font-size:13px; color:var(--text-muted); margin-top:6px;">${esc(plan.scheme)}</div>
+          <div style="font-size:12.5px; color:var(--text-muted); margin-top:4px;"><strong>Важно:</strong> ${esc(plan.rules)}</div>
+          <div style="font-size:12.5px; color:var(--warn); margin-top:4px;">⚠️ ${esc(plan.warnings)}</div>
+          ${actionButtons}
+        </div>
+      `;
+    };
+
+    const stepsHtml = sel
+      ? `
+        <div class="med-step-box">
+          <div style="font-weight:700; font-size:13.5px; margin-bottom:6px;">
+            Контроль выбранного препарата (План ${sel} — только Денис)
+          </div>
+          <label class="med-check-row">
+            <input class="task-check" type="checkbox" id="medAgreed" ${ms.agreedWithDoctor ? 'checked' : ''} />
+            <span>Препарат выбран и согласован с врачом</span>
+          </label>
+          <label class="med-check-row">
+            <input class="task-check" type="checkbox" id="medRecipe" ${ms.recipeReceived ? 'checked' : ''} />
+            <span>Рецепт получен</span>
+          </label>
+          <label class="med-check-row">
+            <input class="task-check" type="checkbox" id="medPurchased" ${ms.purchased ? 'checked' : ''} />
+            <span><strong>Лекарство приобретено</strong> <span style="color:var(--text-soft);">(автоматически закрывает покупку и переводит альтернативу в «не выбран / неактуален»)</span></span>
+          </label>
+          <div class="med-field-grid">
+            <div>
+              <label for="medTablets">Количество купленных таблеток (вручную)</label>
+              <input id="medTablets" type="text" inputmode="numeric" value="${esc(ms.tabletsCount || '')}" placeholder="Например: 8 шт." />
+            </div>
+            <div>
+              <label for="medStartDate">Фактическая дата начала приёма (покупка ≠ старт!)</label>
+              <input id="medStartDate" type="date" value="${esc(ms.startDate || '')}" />
+            </div>
+            <div>
+              <label for="medConfirmedScheme">Подтверждённая врачом схема и дата окончания курса</label>
+              <input id="medConfirmedScheme" type="text" value="${esc(ms.confirmedScheme || '')}" placeholder="Заполнить после уточнения у врача" />
+            </div>
+          </div>
+          <label class="med-check-row" style="margin-top:6px;">
+            <input class="task-check" type="checkbox" id="medCompleted" ${ms.courseCompleted ? 'checked' : ''} />
+            <span>Курс завершён</span>
+          </label>
+          <div style="font-size:12px; color:var(--text-soft); margin-top:6px;">
+            ℹ️ Покупка лекарства не означает начало его приёма. Календарь приёма автоматически не рассчитывается до подтверждения фактического препарата, даты начала и продолжительности врачом.
+          </div>
+        </div>
+      `
+      : `
+        <div style="font-size:12.5px; color:var(--text-soft); margin-top:10px;">
+          Выберите План А или План Б выше, чтобы отметить рецепт, покупку, количество таблеток и фактическое начало курса. Одновременное назначение планов А и Б исключено.
+        </div>
+      `;
+
+    const kitTotal = med.kitItems.length;
+    const kitDone = med.kitItems.filter((k) => !!ms.kit[k.id]).length;
+
+    container.innerHTML = `
+      <div class="card card-warn">
+        <div style="font-weight:700; font-size:14px;">👤 Только для Дениса · H-Clinic (24.12.2026)</div>
+        <div style="font-size:13px; color:var(--text-muted); margin-top:4px;">${esc(med.consultationSummary)}</div>
+        <div style="font-size:13px; font-weight:700; color:var(--danger); margin-top:6px;">⚠️ ${esc(med.scopeWarning)}</div>
+        <div class="chip-row">
+          <button class="action-chip primary" data-open-doc="${esc(med.docId)}">🔒 Заключение и рецепты (PDF)</button>
+          <a class="action-chip success" href="tel:+79959005500">📞 Т-Страх +7 995 900 55 00</a>
+          <a class="action-chip success" href="tel:+35622480218">📞 NIC +356 2248 0218</a>
+        </div>
+        <div style="font-size:12px; color:var(--text-soft); margin-top:6px;">
+          При неотложном состоянии первична медпомощь; при возможности обращаться в ассистанс до оплаты. По п. 9.4.1 Т-Страхование малярию исключает; по NIC лечение малярии отдельно не подтверждено.
+        </div>
+      </div>
+
+      <div class="card ${isPurchased ? 'card-ok' : ''}">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap;">
+          <div style="font-weight:800; font-size:15px;">💊 Приобрести препарат для профилактики малярии</div>
+          ${parentStatusHtml}
+        </div>
+        ${renderPlanCard('A')}
+        ${renderPlanCard('B')}
+        ${stepsHtml}
+      </div>
+
+      <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; flex-wrap:wrap;">
+          <div style="font-weight:700; font-size:14.5px;">${esc(med.reserveAntibiotic.name)}</div>
+          <span class="status-tag status-pending">${esc(med.reserveAntibiotic.badge)}</span>
+        </div>
+        <div style="font-size:13px; color:var(--text-muted); margin-top:6px;">${esc(med.reserveAntibiotic.details)}</div>
+      </div>
+
+      <details class="card" open>
+        <summary style="font-weight:700; cursor:pointer; list-style:none; display:flex; justify-content:space-between; align-items:center;">
+          <span>🧰 Комплектация аптечки (ручная отметка: ${kitDone}/${kitTotal})</span>
+          <span style="font-size:12px; color:var(--text-soft);">▾</span>
+        </summary>
+        <div style="margin-top:8px;">
+          ${med.kitItems
+            .map(
+              (item) => `
+            <label class="med-check-row ${ms.kit[item.id] ? 'task-done' : ''}">
+              <input class="task-check" type="checkbox" data-kit-id="${esc(item.id)}" ${ms.kit[item.id] ? 'checked' : ''} />
+              <span class="task-title">${esc(item.label)}</span>
+            </label>`
+            )
+            .join('')}
+          <div style="font-size:12px; color:var(--text-soft); margin-top:8px; border-top:1px dashed var(--border); padding-top:8px;">
+            ${esc(med.futureNote)}
+          </div>
+        </div>
+      </details>
+    `;
+
+    // Привязка обработчиков медицинского блока
+    bindCommonActions(container);
+
+    container.querySelectorAll('[data-med-select]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.medSelect;
+        if (ms.purchased && ms.selectedPlan && ms.selectedPlan !== key) {
+          showToast('Сначала отмените текущий выбор, чтобы переключить препарат');
+          return;
+        }
+        ms.selectedPlan = key;
+        saveUserState();
+        renderMedical();
+        showToast(`Выбран План ${key} (не забудьте отметить покупку после приобретения)`);
+      });
+    });
+
+    container.querySelectorAll('[data-med-buy]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.medBuy;
+        ms.selectedPlan = key;
+        ms.purchased = true;
+        saveUserState();
+        renderMedical();
+        showToast(`Покупка Плана ${key} отмечена ✓ Альтернативный план переведён в «неактуален»`, 3200);
+      });
+    });
+
+    container.querySelectorAll('[data-med-reset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if ((ms.purchased || ms.startDate || ms.confirmedScheme) && !confirm('Отменить выбор препарата и сбросить отметку покупки?')) {
+          return;
+        }
+        ms.selectedPlan = null;
+        ms.purchased = false;
+        ms.agreedWithDoctor = false;
+        ms.recipeReceived = false;
+        ms.tabletsCount = '';
+        ms.startDate = '';
+        ms.confirmedScheme = '';
+        ms.courseCompleted = false;
+        saveUserState();
+        renderMedical();
+        showToast('Выбор препарата отменён — можно выбрать другой план');
+      });
+    });
+
+    if (sel) {
+      $('medAgreed').addEventListener('change', (e) => {
+        ms.agreedWithDoctor = e.target.checked;
+        saveUserState();
+      });
+      $('medRecipe').addEventListener('change', (e) => {
+        ms.recipeReceived = e.target.checked;
+        saveUserState();
+      });
+      $('medPurchased').addEventListener('change', (e) => {
+        ms.purchased = e.target.checked;
+        saveUserState();
+        renderMedical();
+        showToast(e.target.checked ? `Покупка Плана ${sel} подтверждена ✓` : 'Отметка покупки снята');
+      });
+      $('medTablets').addEventListener('change', (e) => {
+        ms.tabletsCount = e.target.value.trim();
+        saveUserState();
+      });
+      $('medStartDate').addEventListener('change', (e) => {
+        ms.startDate = e.target.value;
+        saveUserState();
+        showToast('Фактическая дата начала сохранена (без авторасчёта графика)');
+      });
+      $('medConfirmedScheme').addEventListener('change', (e) => {
+        ms.confirmedScheme = e.target.value.trim();
+        saveUserState();
+      });
+      $('medCompleted').addEventListener('change', (e) => {
+        ms.courseCompleted = e.target.checked;
+        saveUserState();
+        showToast(e.target.checked ? 'Курс отмечен завершённым ✓' : 'Отметка завершения снята');
+      });
+    }
+
+    container.querySelectorAll('[data-kit-id]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        ms.kit[cb.dataset.kitId] = cb.checked;
+        saveUserState();
+        renderMedical();
+      });
+    });
+  }
+
   // ===== ОТРИСОВКА: ВКЛАДКА «ЗАДАЧИ И ПРАВИЛА» =====
   function isTaskDone(t) {
     return userState.tasksDone[t.id] !== undefined ? !!userState.tasksDone[t.id] : !!t.done;
   }
 
   function renderTasks() {
+    renderMedical();
     const tasks = tripData.tasks;
     const undoneUrgent = tasks.filter((t) => t.urgent && !isTaskDone(t)).length;
     const badge = $('tasksNavBadge');
@@ -1429,7 +1735,7 @@
               <div>
                 <div style="font-size:11.5px; font-weight:700; color:${t.urgent && !done ? 'var(--danger)' : 'var(--text-soft)'};">${esc(t.due)}</div>
                 <div class="task-title" style="font-weight:700;">${esc(t.title)}</div>
-                <div style="font-size:13px; color:var(--text-muted); margin-top:2px;">${esc(t.note)}</div>
+                <div style="font-size:13px; color:var(--text-muted); margin-top:2px;">${linkify(t.note)}</div>
               </div>
             </label>
           </div>
@@ -1453,7 +1759,7 @@
             <span>${esc(r.country)}</span>
             <span style="font-size:12px; color:var(--text-soft);">▾</span>
           </summary>
-          <div style="font-size:13.5px; color:var(--text-muted); margin-top:8px; line-height:1.5;">${linkify(r.text)}</div>
+          <div style="font-size:13.5px; color:var(--text-muted); margin-top:8px; line-height:1.5; white-space:pre-line;">${linkify(r.text)}</div>
         </details>`
       )
       .join('');
@@ -1822,6 +2128,7 @@
             <option value="Виза">Виза</option>
             <option value="Трансфер">Трансфер</option>
             <option value="Страховка">Страховка</option>
+            <option value="Медицина">Медицина</option>
           </select>
         </div>
         <div class="field">

@@ -1,9 +1,9 @@
-const CACHE_NAME = 'travel-26-27-v9';
+const CACHE_NAME = 'travel-26-27-v10';
 const ASSETS = [
   './',
   './index.html',
-  './styles.css?v=9',
-  './app.js?v=9',
+  './styles.css?v=10',
+  './app.js?v=10',
   './manifest.json',
   './icon.svg',
   './icon-192.png',

@@ -841,4 +841,72 @@ button, input, select, textarea {
   font-size: 13.5px;
 }
 
+/* Медицинский модуль и выбор Плана А/Б */
+.med-plan {
+  border: 1.5px solid var(--border);
+  border-radius: 14px;
+  padding: 12px;
+  margin-top: 10px;
+  background: var(--surface-alt);
+}
+
+.med-plan.selected {
+  border-color: var(--primary);
+  background: var(--surface);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}
+
+.med-plan.purchased {
+  border-color: var(--success);
+  background: var(--surface);
+  box-shadow: 0 0 0 2px var(--success-soft);
+}
+
+.med-plan.inactive {
+  opacity: 0.62;
+  border-style: dashed;
+}
+
+.med-step-box {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.med-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 6px 0;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+
+.med-field-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.med-field-grid input {
+  width: 100%;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13.5px;
+}
+
+.med-field-grid label {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-soft);
+  margin-bottom: 3px;
+}
+
 .hidden { display: none !important; }
